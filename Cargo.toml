@@ -1,0 +1,8 @@
+[package]
+name = "diskdelta"
+version = "0.1.0"
+edition = "2021"
+description = "Fast filesystem snapshots that answer what grew, what is stale, and who owns it."
+
+[dependencies]
+jwalk = "0.8"
