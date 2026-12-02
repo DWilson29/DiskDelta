@@ -6,3 +6,7 @@ description = "Fast filesystem snapshots that answer what grew, what is stale, a
 
 [dependencies]
 jwalk = "0.8"
+rusqlite = { version = "0.29", features = ["bundled"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
