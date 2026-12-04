@@ -1,27 +1,16 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use jwalk::WalkDir;
-use rusqlite::{params, Connection};
-
-/// Bump this when the on-disk schema changes in a way old snapshots cannot read.
-const SCHEMA_VERSION: i64 = 1;
-
-// Compact integer values for the `entry.kind` column.
-const KIND_FILE: i64 = 0;
-const KIND_DIR: i64 = 1;
-const KIND_SYMLINK: i64 = 2;
-const KIND_OTHER: i64 = 3;
+use diskdelta::scanner::{self, ScanOptions, ScanStats};
+use diskdelta::synth::{self, GenOptions};
+use diskdelta::{diff, store, human_bytes, human_bytes_signed};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let parsed = match parse_args(&args) {
-        Ok(parsed) => parsed,
+    let command = match parse_command(&args) {
+        Ok(command) => command,
         Err(message) => {
             eprintln!("{message}");
             eprintln!();
@@ -30,473 +19,455 @@ fn main() -> ExitCode {
         }
     };
 
-    match parsed {
-        Parsed::Help => {
-            println!("{}", usage());
-            ExitCode::SUCCESS
-        }
-        Parsed::Run { root, db } => {
-            if !root.is_dir() {
-                eprintln!("error: {} is not a directory", root.display());
-                return ExitCode::from(2);
-            }
-
-            match db {
-                Some(db) => match scan_to_sqlite(&root, &db) {
-                    Ok(stats) => {
-                        print_snapshot_summary(&db, &stats);
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        ExitCode::FAILURE
-                    }
-                },
-                None => scan_to_tsv(&root),
-            }
+    match run(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
         }
     }
 }
 
+fn run(command: Command) -> Result<(), String> {
+    match command {
+        Command::Help => {
+            println!("{}", usage());
+            Ok(())
+        }
+        Command::Scan(command) => run_scan(command),
+        Command::Diff(command) => run_diff(command),
+        Command::Gen(command) => run_gen(command),
+    }
+}
+
 fn usage() -> &'static str {
-    r#"usage: diskdelta <directory> [--db <snapshot.db>]
+    r#"usage:
+  diskdelta scan <path> [--out <snapshot.db>] [--threads N] [--batch N]
+  diskdelta diff <old.db> <new.db> [--old-id N] [--new-id N] [--top N] [--flat]
+  diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
+  diskdelta help
 
-Scan <directory> and print one TSV line per entry, or write a SQLite
-snapshot when --db is given.
+scan writes a snapshot to --out, or prints one TSV line per entry without it.
+diff compares the newest snapshots in two databases, or the snapshots selected
+with --old-id and --new-id. --top 0 means no limit.
 
-options:
-  --db <path>   write a SQLite snapshot database instead of TSV
-  -h, --help    print this help"#
+counts and sizes accept suffixes: 1M, 10M, 1G (powers of 1000)."#
 }
 
-enum Parsed {
+enum Command {
     Help,
-    Run { root: PathBuf, db: Option<PathBuf> },
+    Scan(ScanCommand),
+    Diff(DiffCommand),
+    Gen(GenCommand),
 }
 
-fn parse_args(args: &[OsString]) -> Result<Parsed, String> {
+struct ScanCommand {
+    root: PathBuf,
+    out: Option<PathBuf>,
+    threads: Option<usize>,
+    batch_size: Option<usize>,
+}
+
+struct DiffCommand {
+    old_db: PathBuf,
+    new_db: PathBuf,
+    old_id: Option<i64>,
+    new_id: Option<i64>,
+    top: usize,
+    flat: bool,
+}
+
+struct GenCommand {
+    options: GenOptions,
+}
+
+fn parse_command(args: &[OsString]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Err("error: missing command".to_string());
+    }
+
+    let first = args[0].to_str().unwrap_or("");
+    match first {
+        "help" | "-h" | "--help" => Ok(Command::Help),
+        "scan" => parse_scan(&args[1..]),
+        "diff" => parse_diff(&args[1..]),
+        "gen" | "generate" => parse_gen(&args[1..]),
+        // Keep the Stage 0 invocation working: `diskdelta <path>` scans.
+        _ => parse_scan(args),
+    }
+}
+
+fn parse_scan(args: &[OsString]) -> Result<Command, String> {
     let mut root: Option<PathBuf> = None;
-    let mut db: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut threads: Option<usize> = None;
+    let mut batch_size: Option<usize> = None;
     let mut index = 0;
 
     while index < args.len() {
         let arg = &args[index];
+        let text = arg.to_str();
 
-        if arg.as_os_str() == OsStr::new("--db") {
-            index += 1;
-            let Some(value) = args.get(index) else {
-                return Err("error: --db requires a path".to_string());
-            };
-            set_db(&mut db, PathBuf::from(value.as_os_str()))?;
-        } else if let Some(text) = arg.to_str() {
-            if text == "-h" || text == "--help" {
-                return Ok(Parsed::Help);
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--out") | Some("-o") | Some("--db") => {
+                let value = take_value(args, &mut index, "--out")?;
+                set_once(&mut out, PathBuf::from(value), "output")?;
             }
-
-            if let Some(value) = text.strip_prefix("--db=") {
-                if value.is_empty() {
+            Some(value) if value.starts_with("--out=") || value.starts_with("-o=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --out requires a path".to_string());
+                }
+                set_once(&mut out, PathBuf::from(path), "output")?;
+            }
+            Some(value) if value.starts_with("--db=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
                     return Err("error: --db requires a path".to_string());
                 }
-                set_db(&mut db, PathBuf::from(value))?;
-            } else if text.starts_with('-') && text != "-" {
-                return Err(format!("error: unknown option {text}"));
-            } else {
-                set_root(&mut root, PathBuf::from(arg.as_os_str()))?;
+                set_once(&mut out, PathBuf::from(path), "output")?;
             }
-        } else {
-            set_root(&mut root, PathBuf::from(arg.as_os_str()))?;
+            Some("--threads") => {
+                let value = take_value(args, &mut index, "--threads")?;
+                threads = Some(parse_positive_usize(value, "--threads")?);
+            }
+            Some(value) if value.starts_with("--threads=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                threads = Some(parse_positive_usize(OsStr::new(value), "--threads")?);
+            }
+            Some("--batch") => {
+                let value = take_value(args, &mut index, "--batch")?;
+                batch_size = Some(parse_positive_usize(value, "--batch")?);
+            }
+            Some(value) if value.starts_with("--batch=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                batch_size = Some(parse_positive_usize(OsStr::new(value), "--batch")?);
+            }
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => set_once(&mut root, PathBuf::from(arg), "directory")?,
         }
 
         index += 1;
     }
 
     let root = root.ok_or_else(|| "error: missing directory".to_string())?;
-    Ok(Parsed::Run { root, db })
+    Ok(Command::Scan(ScanCommand {
+        root,
+        out,
+        threads,
+        batch_size,
+    }))
 }
 
-fn set_db(slot: &mut Option<PathBuf>, value: PathBuf) -> Result<(), String> {
+fn parse_diff(args: &[OsString]) -> Result<Command, String> {
+    let mut databases: Vec<PathBuf> = Vec::new();
+    let mut old_id: Option<i64> = None;
+    let mut new_id: Option<i64> = None;
+    let mut top: usize = 20;
+    let mut flat = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--old-id") => {
+                let value = take_value(args, &mut index, "--old-id")?;
+                old_id = Some(parse_snapshot_id(value, "--old-id")?);
+            }
+            Some(value) if value.starts_with("--old-id=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                old_id = Some(parse_snapshot_id(OsStr::new(value), "--old-id")?);
+            }
+            Some("--new-id") => {
+                let value = take_value(args, &mut index, "--new-id")?;
+                new_id = Some(parse_snapshot_id(value, "--new-id")?);
+            }
+            Some(value) if value.starts_with("--new-id=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                new_id = Some(parse_snapshot_id(OsStr::new(value), "--new-id")?);
+            }
+            Some("--top") => {
+                let value = take_value(args, &mut index, "--top")?;
+                top = parse_usize(value, "--top")?;
+            }
+            Some(value) if value.starts_with("--top=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                top = parse_usize(OsStr::new(value), "--top")?;
+            }
+            Some("--flat") => flat = true,
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => databases.push(PathBuf::from(arg)),
+        }
+
+        index += 1;
+    }
+
+    if databases.len() != 2 {
+        return Err("error: diff requires exactly two snapshot databases".to_string());
+    }
+
+    Ok(Command::Diff(DiffCommand {
+        old_db: databases.remove(0),
+        new_db: databases.remove(0),
+        old_id,
+        new_id,
+        top,
+        flat,
+    }))
+}
+
+fn parse_gen(args: &[OsString]) -> Result<Command, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut files: Option<u64> = None;
+    let mut depth: usize = 6;
+    let mut seed: u64 = 42;
+    let mut max_size: u64 = 64 * 1024 * 1024;
+    let mut force = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--files") => {
+                let value = take_value(args, &mut index, "--files")?;
+                files = Some(parse_count(value, "--files")?);
+            }
+            Some(value) if value.starts_with("--files=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                files = Some(parse_count(OsStr::new(value), "--files")?);
+            }
+            Some("--depth") => {
+                let value = take_value(args, &mut index, "--depth")?;
+                depth = parse_usize(value, "--depth")?;
+            }
+            Some(value) if value.starts_with("--depth=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                depth = parse_usize(OsStr::new(value), "--depth")?;
+            }
+            Some("--seed") => {
+                let value = take_value(args, &mut index, "--seed")?;
+                seed = parse_u64(value, "--seed")?;
+            }
+            Some(value) if value.starts_with("--seed=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                seed = parse_u64(OsStr::new(value), "--seed")?;
+            }
+            Some("--max-size") => {
+                let value = take_value(args, &mut index, "--max-size")?;
+                max_size = parse_count(value, "--max-size")?;
+            }
+            Some(value) if value.starts_with("--max-size=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                max_size = parse_count(OsStr::new(value), "--max-size")?;
+            }
+            Some("--force") => force = true,
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => set_once(&mut root, PathBuf::from(arg), "directory")?,
+        }
+
+        index += 1;
+    }
+
+    let root = root.ok_or_else(|| "error: gen requires a destination directory".to_string())?;
+    let files = files.ok_or_else(|| "error: gen requires --files N".to_string())?;
+    if max_size == 0 {
+        return Err("error: --max-size must be greater than zero".to_string());
+    }
+
+    Ok(Command::Gen(GenCommand {
+        options: GenOptions {
+            root,
+            files,
+            depth,
+            seed,
+            max_size,
+            force,
+        },
+    }))
+}
+
+fn take_value<'a>(
+    args: &'a [OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a OsStr, String> {
+    *index += 1;
+    args.get(*index)
+        .map(|value| value.as_os_str())
+        .ok_or_else(|| format!("error: {flag} requires a value"))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, label: &str) -> Result<(), String> {
     if slot.replace(value).is_some() {
-        Err("error: --db given more than once".to_string())
+        Err(format!("error: {label} given more than once"))
     } else {
         Ok(())
     }
 }
 
-fn set_root(slot: &mut Option<PathBuf>, value: PathBuf) -> Result<(), String> {
-    if slot.replace(value).is_some() {
-        Err("error: expected exactly one directory".to_string())
+fn parse_positive_usize(value: &OsStr, flag: &str) -> Result<usize, String> {
+    let parsed = parse_usize(value, flag)?;
+    if parsed == 0 {
+        Err(format!("error: {flag} must be greater than zero"))
     } else {
-        Ok(())
+        Ok(parsed)
     }
 }
 
-/// Walks a directory and prints one tab-separated line per entry:
-///
-///   path <TAB> size_bytes <TAB> accessed_unix_seconds
-///
-/// Directories are included with their own metadata size. Errors (permission
-/// denied, files that vanish mid-scan) are counted and reported on stderr
-/// rather than aborting the walk, per the Stage 2 scanner hardening notes.
-fn scan_to_tsv(root: &Path) -> ExitCode {
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-
-    let mut entries: u64 = 0;
-    let mut total_bytes: u64 = 0;
-    let mut errors: u64 = 0;
-
-    for entry in WalkDir::new(root) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                errors += 1;
-                eprintln!("warning: {err}");
-                continue;
-            }
-        };
-
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                errors += 1;
-                eprintln!("warning: {}: {err}", entry.path().display());
-                continue;
-            }
-        };
-
-        let size = metadata.len();
-        let accessed = metadata
-            .accessed()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-
-        if let Err(err) = writeln!(out, "{}\t{}\t{}", entry.path().display(), size, accessed) {
-            // A closed pipe (for example `| head`) is a normal way to stop.
-            if err.kind() == io::ErrorKind::BrokenPipe {
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("error: failed writing output: {err}");
-            return ExitCode::FAILURE;
-        }
-
-        entries += 1;
-        total_bytes = total_bytes.saturating_add(size);
-    }
-
-    if let Err(err) = out.flush() {
-        if err.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("error: failed flushing output: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-
-    eprintln!("scanned {entries} entries, {total_bytes} bytes, {errors} errors");
-    ExitCode::SUCCESS
+fn parse_usize(value: &OsStr, flag: &str) -> Result<usize, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires a number"))?;
+    text.parse::<usize>()
+        .map_err(|_| format!("error: {flag} requires a non-negative integer"))
 }
 
-struct SnapshotStats {
-    snapshot_id: i64,
-    entries: u64,
-    total_bytes: u64,
-    errors: u64,
-    elapsed: Duration,
-    db_bytes: u64,
-    peak_rss_bytes: Option<u64>,
+fn parse_u64(value: &OsStr, flag: &str) -> Result<u64, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires a number"))?;
+    text.parse::<u64>()
+        .map_err(|_| format!("error: {flag} requires a non-negative integer"))
 }
 
-/// Scans `root` and writes a SQLite snapshot in one transaction.
-///
-/// The schema is intentionally flat for the Stage 0 spike: one `snapshot` row
-/// plus one `entry` row per filesystem entry. Directory rollups and indexes for
-/// the diff command belong in Stage 2, once the storage format is chosen.
-fn scan_to_sqlite(
-    root: &Path,
-    db_path: &Path,
-) -> Result<SnapshotStats, Box<dyn std::error::Error>> {
-    if db_path.is_dir() {
-        return Err(format!(
-            "{} is a directory; --db must name a file",
-            db_path.display()
-        )
-        .into());
+fn parse_snapshot_id(value: &OsStr, flag: &str) -> Result<i64, String> {
+    let parsed = parse_u64(value, flag)?;
+    if parsed == 0 {
+        return Err(format!("error: {flag} must be greater than zero"));
     }
-
-    let scan_started = Instant::now();
-    let scanned_at = unix_now();
-
-    // If the database lives inside the scanned tree, the walk would otherwise
-    // include the database, WAL, and SHM files. Skip just those paths.
-    let root_abs = fs::canonicalize(root)?;
-    let db_abs = absolute_db_path(db_path)?;
-    let skip_paths = database_paths_to_skip(&root_abs, &db_abs);
-
-    let mut conn = Connection::open(db_path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA cache_size = -65536;",
-    )?;
-
-    let schema_version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if schema_version != 0 && schema_version != SCHEMA_VERSION {
-        return Err(format!(
-            "{} has schema version {schema_version}, but this build expects {SCHEMA_VERSION}",
-            db_path.display()
-        )
-        .into());
-    }
-
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS snapshot (
-             id           INTEGER PRIMARY KEY,
-             root         TEXT NOT NULL,
-             scanned_at   INTEGER NOT NULL,
-             host         TEXT,
-             tool_version TEXT NOT NULL,
-             duration_ms  INTEGER NOT NULL,
-             entry_count  INTEGER NOT NULL,
-             total_bytes  INTEGER NOT NULL,
-             error_count  INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS entry (
-             snapshot_id INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
-             path        TEXT NOT NULL,
-             kind        INTEGER NOT NULL,
-             size        INTEGER NOT NULL,
-             mtime       INTEGER,
-             atime       INTEGER,
-             uid         INTEGER,
-             gid         INTEGER
-         );",
-    )?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO snapshot
-             (root, scanned_at, host, tool_version, duration_ms, entry_count, total_bytes, error_count)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0)",
-        params![
-            root.to_string_lossy().to_string(),
-            scanned_at,
-            hostname(),
-            env!("CARGO_PKG_VERSION"),
-        ],
-    )?;
-    let snapshot_id = tx.last_insert_rowid();
-
-    let mut entries: u64 = 0;
-    let mut total_bytes: u64 = 0;
-    let mut errors: u64 = 0;
-
-    {
-        let mut insert = tx.prepare(
-            "INSERT INTO entry
-                 (snapshot_id, path, kind, size, mtime, atime, uid, gid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-
-        for entry in WalkDir::new(root) {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    errors += 1;
-                    eprintln!("warning: {err}");
-                    continue;
-                }
-            };
-
-            let path = entry.path();
-            if should_skip(&path, root, &skip_paths) {
-                continue;
-            }
-
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(err) => {
-                    errors += 1;
-                    eprintln!("warning: {}: {err}", path.display());
-                    continue;
-                }
-            };
-
-            let (uid, gid) = ownership(&metadata);
-            insert.execute(params![
-                snapshot_id,
-                path.to_string_lossy().to_string(),
-                entry_kind(entry.file_type()),
-                metadata.len() as i64,
-                unix_time(metadata.modified()),
-                unix_time(metadata.accessed()),
-                uid,
-                gid,
-            ])?;
-
-            entries += 1;
-            total_bytes = total_bytes.saturating_add(metadata.len());
-        }
-    }
-
-    let scan_elapsed = scan_started.elapsed();
-    tx.execute(
-        "UPDATE snapshot
-            SET duration_ms = ?1, entry_count = ?2, total_bytes = ?3, error_count = ?4
-          WHERE id = ?5",
-        params![
-            scan_elapsed.as_millis() as i64,
-            entries as i64,
-            total_bytes as i64,
-            errors as i64,
-            snapshot_id,
-        ],
-    )?;
-    tx.commit()?;
-
-    // Fold the WAL back into the main file so the reported size reflects the
-    // whole snapshot rather than just whatever has been checkpointed so far.
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    let db_bytes = fs::metadata(db_path)?.len();
-    let elapsed = scan_started.elapsed();
-
-    Ok(SnapshotStats {
-        snapshot_id,
-        entries,
-        total_bytes,
-        errors,
-        elapsed,
-        db_bytes,
-        peak_rss_bytes: peak_rss_bytes(),
-    })
+    i64::try_from(parsed).map_err(|_| format!("error: {flag} is too large"))
 }
 
-fn absolute_db_path(path: &Path) -> io::Result<PathBuf> {
-    let file_name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "database path must include a file name",
-        )
-    })?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(fs::canonicalize(parent)?.join(file_name))
-}
+fn parse_count(value: &OsStr, flag: &str) -> Result<u64, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires a number"))?
+        .trim();
 
-fn database_paths_to_skip(root_abs: &Path, db_abs: &Path) -> Vec<PathBuf> {
-    let Ok(relative) = db_abs.strip_prefix(root_abs) else {
-        return Vec::new();
-    };
-    let Some(file_name) = relative.file_name() else {
-        return Vec::new();
+    if text.is_empty() {
+        return Err(format!("error: {flag} requires a number"));
+    }
+
+    let (number, multiplier) = match text.chars().last().unwrap() {
+        'k' | 'K' => (&text[..text.len() - 1], 1_000u64),
+        'm' | 'M' => (&text[..text.len() - 1], 1_000_000u64),
+        'g' | 'G' => (&text[..text.len() - 1], 1_000_000_000u64),
+        't' | 'T' => (&text[..text.len() - 1], 1_000_000_000_000u64),
+        _ => (text, 1u64),
     };
 
-    let mut paths = vec![relative.to_path_buf()];
-    for suffix in ["-wal", "-shm"] {
-        let mut name = file_name.to_os_string();
-        name.push(suffix);
-        paths.push(relative.with_file_name(name));
-    }
-    paths
+    let number: u64 = number
+        .parse()
+        .map_err(|_| format!("error: {flag} requires a non-negative integer"))?;
+    number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("error: {flag} is too large"))
 }
 
-fn should_skip(path: &Path, root: &Path, skip_paths: &[PathBuf]) -> bool {
-    if skip_paths.is_empty() {
-        return false;
-    }
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    skip_paths.iter().any(|skip| skip == relative)
-}
-
-fn entry_kind(file_type: fs::FileType) -> i64 {
-    if file_type.is_dir() {
-        KIND_DIR
-    } else if file_type.is_file() {
-        KIND_FILE
-    } else if file_type.is_symlink() {
-        KIND_SYMLINK
-    } else {
-        KIND_OTHER
-    }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn unix_time(time: io::Result<SystemTime>) -> Option<i64> {
-    time.ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-}
-
-#[cfg(unix)]
-fn ownership(metadata: &fs::Metadata) -> (Option<u32>, Option<u32>) {
-    use std::os::unix::fs::MetadataExt;
-    (Some(metadata.uid()), Some(metadata.gid()))
-}
-
-#[cfg(not(unix))]
-fn ownership(_metadata: &fs::Metadata) -> (Option<u32>, Option<u32>) {
-    (None, None)
-}
-
-#[cfg(unix)]
-fn hostname() -> Option<String> {
-    let mut buffer = [0u8; 256];
-    let result = unsafe {
-        libc::gethostname(buffer.as_mut_ptr() as *mut libc::c_char, buffer.len())
-    };
-    if result != 0 {
-        return None;
+fn run_scan(command: ScanCommand) -> Result<(), String> {
+    if !command.root.is_dir() {
+        return Err(format!("{} is not a directory", command.root.display()));
     }
 
-    let end = buffer
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(buffer.len());
-    String::from_utf8(buffer[..end].to_vec()).ok()
-}
+    match command.out {
+        Some(out) => {
+            let mut options = ScanOptions::new(command.root, out);
+            options.threads = command.threads;
+            if let Some(batch_size) = command.batch_size {
+                options.batch_size = batch_size;
+            }
 
-#[cfg(not(unix))]
-fn hostname() -> Option<String> {
-    env::var("COMPUTERNAME").ok()
-}
-
-#[cfg(unix)]
-fn peak_rss_bytes() -> Option<u64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    let result = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    if result != 0 {
-        return None;
-    }
-
-    let usage = unsafe { usage.assume_init() };
-    let max_rss = usage.ru_maxrss as u64;
-
-    // Linux reports ru_maxrss in KiB; macOS reports it in bytes.
-    #[cfg(target_os = "linux")]
-    {
-        Some(max_rss.saturating_mul(1024))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Some(max_rss)
+            let stats = scanner::scan(&options).map_err(|err| err.to_string())?;
+            print_snapshot_summary(&options.db_path, &stats);
+            Ok(())
+        }
+        None => {
+            scanner::scan_tsv(&command.root).map_err(|err| err.to_string())?;
+            Ok(())
+        }
     }
 }
 
-#[cfg(not(unix))]
-fn peak_rss_bytes() -> Option<u64> {
-    None
+fn run_diff(command: DiffCommand) -> Result<(), String> {
+    let old_connection = store::open_read(&command.old_db)
+        .map_err(|err| format!("{}: {err}", command.old_db.display()))?;
+    let new_connection = store::open_read(&command.new_db)
+        .map_err(|err| format!("{}: {err}", command.new_db.display()))?;
+
+    let old_meta = store::read_snapshot(&old_connection, command.old_id).map_err(|e| e.to_string())?;
+    let new_meta = store::read_snapshot(&new_connection, command.new_id).map_err(|e| e.to_string())?;
+
+    let old_sizes = store::load_dir_sizes(&old_connection, old_meta.id).map_err(|e| e.to_string())?;
+    let new_sizes = store::load_dir_sizes(&new_connection, new_meta.id).map_err(|e| e.to_string())?;
+    let changes = diff::compute_changes(&old_sizes, &new_sizes);
+
+    if command.flat {
+        eprintln!(
+            "old: snapshot #{}  root={}  scanned_at={}",
+            old_meta.id, old_meta.root, old_meta.scanned_at
+        );
+        eprintln!(
+            "new: snapshot #{}  root={}  scanned_at={}",
+            new_meta.id, new_meta.root, new_meta.scanned_at
+        );
+        print!("{}", diff::render_flat(&changes, command.top));
+        return Ok(());
+    }
+
+    println!(
+        "old: snapshot #{}  root={}  scanned_at={}",
+        old_meta.id, old_meta.root, old_meta.scanned_at
+    );
+    println!(
+        "new: snapshot #{}  root={}  scanned_at={}",
+        new_meta.id, new_meta.root, new_meta.scanned_at
+    );
+
+    if let Some(root) = changes.iter().find(|change| change.path == ".") {
+        println!(
+            "total: {} -> {} ({})",
+            human_bytes(root.old_bytes),
+            human_bytes(root.new_bytes),
+            human_bytes_signed(root.delta),
+        );
+    }
+    println!();
+
+    if changes.iter().all(|change| change.delta == 0) {
+        println!("no size changes between these snapshots");
+        return Ok(());
+    }
+
+    print!("{}", diff::render_tree(&changes, command.top));
+    Ok(())
 }
 
-fn print_snapshot_summary(db_path: &Path, stats: &SnapshotStats) {
+fn run_gen(command: GenCommand) -> Result<(), String> {
+    let stats = synth::generate(&command.options).map_err(|err| err.to_string())?;
+    println!(
+        "generated {} files in {} directories ({}) in {:.2}s",
+        stats.files,
+        stats.dirs,
+        human_bytes(stats.bytes),
+        stats.elapsed.as_secs_f64(),
+    );
+    Ok(())
+}
+
+fn print_snapshot_summary(db_path: &std::path::Path, stats: &ScanStats) {
     let seconds = stats.elapsed.as_secs_f64();
     let entries_per_second = if seconds > 0.0 {
         stats.entries as f64 / seconds
@@ -532,18 +503,56 @@ fn print_snapshot_summary(db_path: &Path, stats: &SnapshotStats) {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if bytes < 1024 {
-        return format!("{bytes} B");
+    fn os(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
     }
 
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
+    #[test]
+    fn bare_path_defaults_to_scan() {
+        let command = parse_command(&os(&["/tmp"])).unwrap();
+        match command {
+            Command::Scan(scan) => {
+                assert_eq!(scan.root, PathBuf::from("/tmp"));
+                assert!(scan.out.is_none());
+            }
+            _ => panic!("expected scan"),
+        }
     }
-    format!("{value:.1} {}", UNITS[unit])
+
+    #[test]
+    fn scan_parses_out_alias_and_threads() {
+        let command = parse_command(&os(&[
+            "scan",
+            "/tmp",
+            "--db",
+            "snap.db",
+            "--threads",
+            "4",
+            "--batch=1000",
+        ]))
+        .unwrap();
+        match command {
+            Command::Scan(scan) => {
+                assert_eq!(scan.out, Some(PathBuf::from("snap.db")));
+                assert_eq!(scan.threads, Some(4));
+                assert_eq!(scan.batch_size, Some(1000));
+            }
+            _ => panic!("expected scan"),
+        }
+    }
+
+    #[test]
+    fn diff_requires_two_databases() {
+        assert!(parse_command(&os(&["diff", "one.db"])).is_err());
+    }
+
+    #[test]
+    fn counts_accept_suffixes() {
+        assert_eq!(parse_count(OsStr::new("10M"), "--files").unwrap(), 10_000_000);
+        assert_eq!(parse_count(OsStr::new("2k"), "--files").unwrap(), 2_000);
+    }
 }
