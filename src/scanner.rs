@@ -5,17 +5,31 @@
 //! connection and drains the channel, so the traversal never waits on database
 //! I/O except when the bounded queue is full (the intended backpressure that
 //! keeps memory flat).
+//!
+//! Stage 2 hardening lives here:
+//!
+//! - hardlinks are counted once per `(device, inode)` pair;
+//! - symlinks are recorded but never followed, so symlink cycles cannot occur;
+//! - sparse files record apparent and allocated size separately;
+//! - the walk stays on the root filesystem by default (`--cross-mounts` opts
+//!   in to crossing, with directory-identity cycle detection);
+//! - unreadable or vanished entries are logged and counted, not fatal;
+//! - glob excludes prune paths (and, for directories, their subtrees) before
+//!   they are statted or recorded.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jwalk::{Parallelism, WalkDir};
+use jwalk::{DirEntry, Parallelism, WalkDirGeneric};
 use rusqlite::{params, Connection};
 
+use crate::exclude::GlobSet;
 use crate::store::{self, NewSnapshot};
 use crate::{unix_now, unix_time, Result, KIND_DIR, KIND_FILE, KIND_OTHER, KIND_SYMLINK};
 
@@ -25,12 +39,25 @@ const DEFAULT_BATCH_SIZE: usize = 2048;
 /// bounds the memory held between the walker and the writer.
 const WRITER_QUEUE_DEPTH: usize = 16;
 
+/// Client state carried by each `jwalk` entry. The metadata is collected once,
+/// on the walker's rayon worker, and then reused by the single-threaded
+/// consumer. `ReadDirState` is unused, hence the leading `()`.
+type WalkState = ((), EntryState);
+type Walker = WalkDirGeneric<WalkState>;
+
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     pub root: PathBuf,
     pub db_path: PathBuf,
     pub threads: Option<usize>,
     pub batch_size: usize,
+    /// Glob patterns for paths to skip. Patterns without `/` match a file name
+    /// at any depth; patterns with `/` match the snapshot-relative path.
+    pub excludes: Vec<String>,
+    /// Follow directory entries onto other filesystems. Off by default so a
+    /// scan of `/data` does not silently absorb `/proc`, network mounts, or
+    /// removable media.
+    pub cross_mounts: bool,
 }
 
 impl ScanOptions {
@@ -40,6 +67,8 @@ impl ScanOptions {
             db_path,
             threads: None,
             batch_size: DEFAULT_BATCH_SIZE,
+            excludes: Vec::new(),
+            cross_mounts: false,
         }
     }
 }
@@ -49,7 +78,16 @@ pub struct ScanStats {
     pub snapshot_id: i64,
     pub entries: u64,
     pub total_bytes: u64,
+    pub total_allocated_bytes: u64,
     pub errors: u64,
+    /// Hardlinked entries collapsed into an earlier link to the same inode.
+    pub hardlinks: u64,
+    /// Directories recorded but not descended into because they are on another
+    /// filesystem.
+    pub mount_points_skipped: u64,
+    /// Directories recorded but not descended into because their identity was
+    /// already visited (only possible with `--cross-mounts`).
+    pub cycles_skipped: u64,
     pub elapsed: Duration,
     pub db_bytes: u64,
     pub peak_rss_bytes: Option<u64>,
@@ -59,15 +97,80 @@ struct Entry {
     rel_path: String,
     kind: i64,
     size: u64,
+    allocated: u64,
     mtime: Option<i64>,
     atime: Option<i64>,
     uid: Option<u32>,
     gid: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct EntryMeta {
+    kind: i64,
+    size: u64,
+    allocated: u64,
+    mtime: Option<i64>,
+    atime: Option<i64>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    device: u64,
+    inode: u64,
+    nlink: u64,
+}
+
+impl EntryMeta {
+    fn from_metadata(metadata: &fs::Metadata, file_type: fs::FileType) -> EntryMeta {
+        let (device, inode, nlink) = identity(metadata);
+        let (uid, gid) = ownership(metadata);
+
+        EntryMeta {
+            kind: entry_kind(file_type),
+            size: metadata.len(),
+            allocated: allocated_size(metadata),
+            mtime: unix_time(metadata.modified()),
+            atime: unix_time(metadata.accessed()),
+            uid,
+            gid,
+            device,
+            inode,
+            nlink,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct EntryState {
+    meta: Option<EntryMeta>,
+    error: Option<String>,
+    pruned_mount: bool,
+    pruned_cycle: bool,
+}
+
+#[derive(Debug, Default)]
+struct ScanCounters {
+    errors: u64,
+    hardlinks: u64,
+    mount_points_skipped: u64,
+    cycles_skipped: u64,
+}
+
 enum WriterMsg {
     Batch(Vec<Entry>),
-    Finish { errors: u64 },
+    Finish(ScanCounters),
+}
+
+struct WalkConfig {
+    root: PathBuf,
+    excludes: GlobSet,
+    cross_mounts: bool,
+    root_device: Option<u64>,
+    /// Only populated when crossing mount boundaries on a platform that can
+    /// identify directories, where a directory can legitimately be reached
+    /// more than once. Keeping this unset for the default single-filesystem
+    /// walk means cycle detection does not add memory proportional to the tree
+    /// size. Symlinks are never followed, so they cannot create cycles in the
+    /// default mode.
+    visited_dirs: Option<Mutex<HashSet<(u64, u64)>>>,
 }
 
 /// Scan `options.root` and append a snapshot to `options.db_path`.
@@ -99,20 +202,26 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
         .name("diskdelta-writer".to_string())
         .spawn(move || writer_loop(&db_path, &root_text, scanned_at, receiver, started))?;
 
-    let mut errors: u64 = 0;
-    let mut batch = Vec::with_capacity(options.batch_size);
-    let mut send_error: Option<crate::Error> = None;
+    let walker = build_walker(
+        &options.root,
+        &options.excludes,
+        options.cross_mounts,
+        options.threads,
+    )?;
 
-    let mut walker = WalkDir::new(&options.root);
-    if let Some(threads) = options.threads {
-        walker = walker.parallelism(Parallelism::RayonNewPool(threads));
-    }
+    let mut counters = ScanCounters::default();
+    let mut batch = Vec::with_capacity(options.batch_size);
+    // Only hardlinked entries need to be tracked. Most files have `nlink == 1`
+    // and therefore never enter this set, keeping memory proportional to the
+    // number of hardlinks rather than the number of files.
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut send_error: Option<crate::Error> = None;
 
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
-                errors += 1;
+                counters.errors += 1;
                 eprintln!("warning: {err}");
                 continue;
             }
@@ -125,29 +234,44 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
 
         // jwalk records a failed `read_dir` on the directory entry itself
         // instead of yielding a separate error item.
-        if let Some(err) = &entry.read_children_error {
-            errors += 1;
+        let read_children_error = entry.read_children_error.as_ref().map(|err| err.to_string());
+        let state = entry.client_state;
+
+        if let Some(err) = read_children_error {
+            counters.errors += 1;
             eprintln!("warning: {err}");
         }
 
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                errors += 1;
-                eprintln!("warning: {}: {err}", path.display());
-                continue;
-            }
+        if let Some(err) = state.error {
+            counters.errors += 1;
+            eprintln!("warning: {}: {err}", path.display());
+            continue;
+        }
+
+        let Some(meta) = state.meta else {
+            counters.errors += 1;
+            eprintln!("warning: {}: no metadata available", path.display());
+            continue;
         };
 
-        let (uid, gid) = ownership(&metadata);
+        if state.pruned_mount {
+            counters.mount_points_skipped += 1;
+        }
+        if state.pruned_cycle {
+            counters.cycles_skipped += 1;
+        }
+
+        let (size, allocated) = dedup_hardlink(&meta, &mut seen_inodes, &mut counters);
+
         batch.push(Entry {
             rel_path: relative_path(&options.root, &path),
-            kind: entry_kind(entry.file_type()),
-            size: metadata.len(),
-            mtime: unix_time(metadata.modified()),
-            atime: unix_time(metadata.accessed()),
-            uid,
-            gid,
+            kind: meta.kind,
+            size,
+            allocated,
+            mtime: meta.mtime,
+            atime: meta.atime,
+            uid: meta.uid,
+            gid: meta.gid,
         });
 
         if batch.len() >= options.batch_size {
@@ -165,7 +289,7 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
         }
     }
     if send_error.is_none() {
-        if let Err(err) = sender.send(WriterMsg::Finish { errors }) {
+        if let Err(err) = sender.send(WriterMsg::Finish(counters)) {
             send_error = Some(format!("snapshot writer stopped: {err}").into());
         }
     }
@@ -219,14 +343,15 @@ fn writer_loop(
 
     let mut entries: u64 = 0;
     let mut total_bytes: u64 = 0;
-    let mut errors: u64 = 0;
+    let mut total_allocated: u64 = 0;
+    let mut counters = ScanCounters::default();
     let mut finished = false;
 
     {
         let mut insert = transaction.prepare(
             "INSERT INTO entry
-                 (snapshot_id, path, kind, size, mtime, atime, uid, gid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
 
         while let Ok(message) = receiver.recv() {
@@ -238,6 +363,7 @@ fn writer_loop(
                             entry.rel_path,
                             entry.kind,
                             entry.size as i64,
+                            entry.allocated as i64,
                             entry.mtime,
                             entry.atime,
                             entry.uid,
@@ -245,10 +371,11 @@ fn writer_loop(
                         ])?;
                         entries += 1;
                         total_bytes = total_bytes.saturating_add(entry.size);
+                        total_allocated = total_allocated.saturating_add(entry.allocated);
                     }
                 }
-                WriterMsg::Finish { errors: count } => {
-                    errors = count;
+                WriterMsg::Finish(summary) => {
+                    counters = summary;
                     finished = true;
                     break;
                 }
@@ -268,7 +395,7 @@ fn writer_loop(
         duration_ms,
         entries,
         total_bytes,
-        errors,
+        counters.errors,
     )?;
     transaction.commit()?;
 
@@ -282,11 +409,143 @@ fn writer_loop(
         snapshot_id,
         entries,
         total_bytes,
-        errors,
+        total_allocated_bytes: total_allocated,
+        errors: counters.errors,
+        hardlinks: counters.hardlinks,
+        mount_points_skipped: counters.mount_points_skipped,
+        cycles_skipped: counters.cycles_skipped,
         elapsed,
         db_bytes,
         peak_rss_bytes: crate::peak_rss_bytes(),
     })
+}
+
+/// Count each `(device, inode)` pair once. The first link keeps the full
+/// apparent/allocated size; later links are still recorded (so their paths
+/// exist in the snapshot) but contribute zero bytes. This mirrors `du`: the
+/// inode's bytes are attributed to whichever path the walk visits first.
+fn dedup_hardlink(
+    meta: &EntryMeta,
+    seen: &mut HashSet<(u64, u64)>,
+    counters: &mut ScanCounters,
+) -> (u64, u64) {
+    if meta.nlink > 1 && meta.kind != KIND_DIR {
+        if seen.insert((meta.device, meta.inode)) {
+            (meta.size, meta.allocated)
+        } else {
+            counters.hardlinks += 1;
+            (0, 0)
+        }
+    } else {
+        (meta.size, meta.allocated)
+    }
+}
+
+/// Build the walker shared by the database and TSV scan paths.
+fn build_walker(
+    root: &Path,
+    excludes: &[String],
+    cross_mounts: bool,
+    threads: Option<usize>,
+) -> Result<Walker> {
+    let root_device = fs::metadata(root).ok().and_then(|metadata| device_id(&metadata));
+    let config = Arc::new(WalkConfig {
+        root: root.to_path_buf(),
+        excludes: GlobSet::new(excludes),
+        cross_mounts,
+        root_device,
+        // Directory identity is only available on Unix; on other platforms a
+        // placeholder identity would make every directory look like a repeat
+        // and prune the whole tree when crossing mounts.
+        visited_dirs: if cross_mounts && cfg!(unix) {
+            Some(Mutex::new(HashSet::new()))
+        } else {
+            None
+        },
+    });
+
+    let mut walker = WalkDirGeneric::<WalkState>::new(root)
+        // jwalk skips dotfiles by default; a disk-usage scanner must include
+        // them. Excludes are the only way to skip entries.
+        .skip_hidden(false)
+        .follow_links(false);
+
+    if let Some(threads) = threads {
+        walker = walker.parallelism(Parallelism::RayonNewPool(threads));
+    }
+
+    let process_config = Arc::clone(&config);
+    walker = walker.process_read_dir(move |depth, dir_path, _state, children| {
+        process_read_dir(&process_config, depth, dir_path, children);
+    });
+
+    Ok(walker)
+}
+
+/// Called for each directory before its children are scheduled. This is where
+/// excludes, mount boundaries, and cycle detection are enforced: pruning here
+/// means the walker never descends into a skipped subtree, and the entries are
+/// statted only once.
+fn process_read_dir(
+    config: &WalkConfig,
+    _depth: Option<usize>,
+    _dir_path: &Path,
+    children: &mut Vec<jwalk::Result<DirEntry<WalkState>>>,
+) {
+    children.retain_mut(|child| {
+        let entry = match child {
+            Ok(entry) => entry,
+            // Keep walker errors; the consumer logs and counts them.
+            Err(_) => return true,
+        };
+
+        let relative = relative_path(&config.root, &entry.path());
+        if relative != "." && config.excludes.is_match(&relative) {
+            // Dropping the entry removes it from the snapshot and, for a
+            // directory, prunes its entire subtree.
+            return false;
+        }
+
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                entry.client_state.error = Some(err.to_string());
+                return true;
+            }
+        };
+
+        let meta = EntryMeta::from_metadata(&metadata, entry.file_type());
+        if entry.file_type().is_dir() {
+            let mount_boundary = crosses_mount_boundary(
+                config.cross_mounts,
+                config.root_device,
+                meta.device,
+            );
+            if mount_boundary {
+                entry.read_children_path = None;
+                entry.client_state.pruned_mount = true;
+            } else if let Some(visited) = &config.visited_dirs {
+                let mut visited = visited
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !visited.insert((meta.device, meta.inode)) {
+                    entry.read_children_path = None;
+                    entry.client_state.pruned_cycle = true;
+                }
+            }
+        }
+
+        entry.client_state.meta = Some(meta);
+        true
+    });
+}
+
+fn crosses_mount_boundary(
+    cross_mounts: bool,
+    root_device: Option<u64>,
+    device: u64,
+) -> bool {
+    !cross_mounts && root_device.map_or(false, |root| root != device)
 }
 
 /// Walk a tree and print one tab-separated line per entry:
@@ -296,14 +555,21 @@ fn writer_loop(
 /// Errors (permission denied, files that vanish mid-scan) are counted and
 /// reported on stderr rather than aborting the walk.
 pub fn scan_tsv(root: &Path) -> Result<u64> {
+    scan_tsv_with(root, &[], false)
+}
+
+/// `scan_tsv` with the same exclude and mount-boundary controls as `scan`.
+pub fn scan_tsv_with(root: &Path, excludes: &[String], cross_mounts: bool) -> Result<u64> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
 
     let mut entries: u64 = 0;
     let mut total_bytes: u64 = 0;
     let mut errors: u64 = 0;
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let walker = build_walker(root, excludes, cross_mounts, None)?;
 
-    for entry in WalkDir::new(root) {
+    for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -313,29 +579,39 @@ pub fn scan_tsv(root: &Path) -> Result<u64> {
             }
         };
 
-        if let Some(err) = &entry.read_children_error {
+        let path = entry.path();
+        let read_children_error = entry.read_children_error.as_ref().map(|err| err.to_string());
+        let state = entry.client_state;
+
+        if let Some(err) = read_children_error {
             errors += 1;
             eprintln!("warning: {err}");
         }
 
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                errors += 1;
-                eprintln!("warning: {}: {err}", entry.path().display());
-                continue;
-            }
+        if let Some(err) = state.error {
+            errors += 1;
+            eprintln!("warning: {}: {err}", path.display());
+            continue;
+        }
+
+        let Some(meta) = state.meta else {
+            errors += 1;
+            eprintln!("warning: {}: no metadata available", path.display());
+            continue;
         };
 
-        let size = metadata.len();
-        let accessed = metadata
-            .accessed()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+        let size = if meta.nlink > 1 && meta.kind != KIND_DIR {
+            if seen_inodes.insert((meta.device, meta.inode)) {
+                meta.size
+            } else {
+                0
+            }
+        } else {
+            meta.size
+        };
+        let accessed = meta.atime.unwrap_or(0);
 
-        if let Err(err) = writeln!(out, "{}\t{}\t{}", entry.path().display(), size, accessed) {
+        if let Err(err) = writeln!(out, "{}\t{}\t{}", path.display(), size, accessed) {
             // A closed pipe (for example `| head`) is a normal way to stop.
             if err.kind() == io::ErrorKind::BrokenPipe {
                 return Ok(entries);
@@ -440,6 +716,44 @@ fn ownership(_metadata: &fs::Metadata) -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
+/// Apparent size (`metadata.len()`) and allocated size are deliberately
+/// separate: a sparse file can be terabytes apparent while occupying only a few
+/// blocks. `st_blocks` is reported in 512-byte units on Unix.
+#[cfg(unix)]
+fn allocated_size(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.blocks().saturating_mul(512)
+}
+
+#[cfg(not(unix))]
+fn allocated_size(metadata: &fs::Metadata) -> u64 {
+    // No portable allocated-size API here; fall back to apparent size rather
+    // than reporting a misleading zero.
+    metadata.len()
+}
+
+#[cfg(unix)]
+fn identity(metadata: &fs::Metadata) -> (u64, u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino(), metadata.nlink())
+}
+
+#[cfg(not(unix))]
+fn identity(_metadata: &fs::Metadata) -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
+#[cfg(unix)]
+fn device_id(metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.dev())
+}
+
+#[cfg(not(unix))]
+fn device_id(_metadata: &fs::Metadata) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +767,42 @@ mod tests {
             "a/b.txt"
         );
         assert_eq!(relative_path(root, Path::new("/data/share/./a")), "a");
+    }
+
+    #[test]
+    fn mount_boundaries_are_only_crossed_when_requested() {
+        assert!(crosses_mount_boundary(false, Some(1), 2));
+        assert!(!crosses_mount_boundary(true, Some(1), 2));
+        assert!(!crosses_mount_boundary(false, Some(1), 1));
+        // Platforms without a device id cannot enforce a boundary.
+        assert!(!crosses_mount_boundary(false, None, 2));
+    }
+
+    #[test]
+    fn hardlink_dedup_keeps_the_first_link_only() {
+        let meta = EntryMeta {
+            kind: KIND_FILE,
+            size: 5_000,
+            allocated: 4_096,
+            nlink: 2,
+            device: 7,
+            inode: 99,
+            ..EntryMeta::default()
+        };
+        let mut seen = HashSet::new();
+        let mut counters = ScanCounters::default();
+
+        assert_eq!(dedup_hardlink(&meta, &mut seen, &mut counters), (5_000, 4_096));
+        assert_eq!(dedup_hardlink(&meta, &mut seen, &mut counters), (0, 0));
+        assert_eq!(counters.hardlinks, 1);
+
+        // A single-link file is never tracked.
+        let single = EntryMeta {
+            nlink: 1,
+            inode: 100,
+            ..meta
+        };
+        assert_eq!(dedup_hardlink(&single, &mut seen, &mut counters), (5_000, 4_096));
+        assert_eq!(counters.hardlinks, 1);
     }
 }

@@ -43,6 +43,7 @@ fn run(command: Command) -> Result<(), String> {
 fn usage() -> &'static str {
     r#"usage:
   diskdelta scan <path> [--out <snapshot.db>] [--threads N] [--batch N]
+                [--exclude GLOB]... [--cross-mounts]
   diskdelta diff <old.db> <new.db> [--old-id N] [--new-id N] [--top N] [--flat]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
   diskdelta help
@@ -50,6 +51,12 @@ fn usage() -> &'static str {
 scan writes a snapshot to --out, or prints one TSV line per entry without it.
 diff compares the newest snapshots in two databases, or the snapshots selected
 with --old-id and --new-id. --top 0 means no limit.
+
+--exclude may be repeated. A pattern without / matches a file name at any
+depth (for example '*.tmp' or 'node_modules'); a pattern with / matches the
+snapshot-relative path (for example 'data/cache/**').
+--cross-mounts opts in to walking across filesystem boundaries; the default
+stays on the root filesystem.
 
 counts and sizes accept suffixes: 1M, 10M, 1G (powers of 1000)."#
 }
@@ -66,6 +73,8 @@ struct ScanCommand {
     out: Option<PathBuf>,
     threads: Option<usize>,
     batch_size: Option<usize>,
+    excludes: Vec<String>,
+    cross_mounts: bool,
 }
 
 struct DiffCommand {
@@ -102,6 +111,8 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
     let mut out: Option<PathBuf> = None;
     let mut threads: Option<usize> = None;
     let mut batch_size: Option<usize> = None;
+    let mut excludes: Vec<String> = Vec::new();
+    let mut cross_mounts = false;
     let mut index = 0;
 
     while index < args.len() {
@@ -144,6 +155,15 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
                 let value = value.splitn(2, '=').nth(1).unwrap_or("");
                 batch_size = Some(parse_positive_usize(OsStr::new(value), "--batch")?);
             }
+            Some("--exclude") => {
+                let value = take_value(args, &mut index, "--exclude")?;
+                excludes.push(parse_glob(value, "--exclude")?);
+            }
+            Some(value) if value.starts_with("--exclude=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                excludes.push(parse_glob(OsStr::new(value), "--exclude")?);
+            }
+            Some("--cross-mounts") => cross_mounts = true,
             Some(value) if value.starts_with('-') && value != "-" => {
                 return Err(format!("error: unknown option {value}"));
             }
@@ -159,6 +179,8 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
         out,
         threads,
         batch_size,
+        excludes,
+        cross_mounts,
     }))
 }
 
@@ -351,6 +373,16 @@ fn parse_snapshot_id(value: &OsStr, flag: &str) -> Result<i64, String> {
     i64::try_from(parsed).map_err(|_| format!("error: {flag} is too large"))
 }
 
+fn parse_glob(value: &OsStr, flag: &str) -> Result<String, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires a valid UTF-8 pattern"))?;
+    if text.is_empty() {
+        return Err(format!("error: {flag} requires a non-empty pattern"));
+    }
+    Ok(text.to_string())
+}
+
 fn parse_count(value: &OsStr, flag: &str) -> Result<u64, String> {
     let text = value
         .to_str()
@@ -386,6 +418,8 @@ fn run_scan(command: ScanCommand) -> Result<(), String> {
         Some(out) => {
             let mut options = ScanOptions::new(command.root, out);
             options.threads = command.threads;
+            options.excludes = command.excludes;
+            options.cross_mounts = command.cross_mounts;
             if let Some(batch_size) = command.batch_size {
                 options.batch_size = batch_size;
             }
@@ -395,7 +429,8 @@ fn run_scan(command: ScanCommand) -> Result<(), String> {
             Ok(())
         }
         None => {
-            scanner::scan_tsv(&command.root).map_err(|err| err.to_string())?;
+            scanner::scan_tsv_with(&command.root, &command.excludes, command.cross_mounts)
+                .map_err(|err| err.to_string())?;
             Ok(())
         }
     }
@@ -491,7 +526,24 @@ fn print_snapshot_summary(db_path: &std::path::Path, stats: &ScanStats) {
         human_bytes(stats.total_bytes),
         stats.total_bytes
     );
+    println!(
+        "  allocated: {} ({} bytes on disk)",
+        human_bytes(stats.total_allocated_bytes),
+        stats.total_allocated_bytes
+    );
     println!("  errors:    {}", stats.errors);
+    if stats.hardlinks > 0 {
+        println!("  hardlinks: {} duplicate links collapsed", stats.hardlinks);
+    }
+    if stats.mount_points_skipped > 0 {
+        println!(
+            "  mounts:    {} directories not crossed",
+            stats.mount_points_skipped
+        );
+    }
+    if stats.cycles_skipped > 0 {
+        println!("  cycles:    {} directories skipped", stats.cycles_skipped);
+    }
     println!("  elapsed:   {seconds:.2}s ({entries_per_second:.0} entries/s)");
     println!(
         "  db size:   {} ({bytes_per_entry:.0} bytes/entry)",
@@ -540,6 +592,26 @@ mod tests {
                 assert_eq!(scan.out, Some(PathBuf::from("snap.db")));
                 assert_eq!(scan.threads, Some(4));
                 assert_eq!(scan.batch_size, Some(1000));
+            }
+            _ => panic!("expected scan"),
+        }
+    }
+
+    #[test]
+    fn scan_parses_excludes_and_cross_mounts() {
+        let command = parse_command(&os(&[
+            "scan",
+            "/tmp",
+            "--exclude",
+            "*.tmp",
+            "--exclude=node_modules",
+            "--cross-mounts",
+        ]))
+        .unwrap();
+        match command {
+            Command::Scan(scan) => {
+                assert_eq!(scan.excludes, vec!["*.tmp", "node_modules"]);
+                assert!(scan.cross_mounts);
             }
             _ => panic!("expected scan"),
         }

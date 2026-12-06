@@ -13,10 +13,10 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use crate::{parent_dir, Result, KIND_DIR};
 
 /// Bump this when the on-disk schema changes in a way old snapshots cannot read.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 pub const ENTRY_COLUMNS: &str =
-    "snapshot_id, path, kind, size, mtime, atime, uid, gid";
+    "snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid";
 
 pub struct NewSnapshot<'a> {
     pub root: &'a str,
@@ -58,12 +58,22 @@ pub fn configure_write(conn: &Connection) -> Result<()> {
 pub fn ensure_schema(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != 0 && version != SCHEMA_VERSION {
-        return Err(format!(
-            "{} has snapshot format version {version}, but this build expects {SCHEMA_VERSION}; \
-             re-scan the tree with this build",
-            database_path(conn)
-        )
-        .into());
+        // Version 2 snapshots predate the `allocated` column. Add it in place
+        // so an old database can still be appended to without a full rescan.
+        if version == 2 {
+            conn.execute_batch(
+                "ALTER TABLE entry
+                     ADD COLUMN allocated INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 3;",
+            )?;
+        } else {
+            return Err(format!(
+                "{} has snapshot format version {version}, but this build expects {SCHEMA_VERSION}; \
+                 re-scan the tree with this build",
+                database_path(conn)
+            )
+            .into());
+        }
     }
 
     conn.execute_batch(
@@ -83,6 +93,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
              path        TEXT NOT NULL,
              kind        INTEGER NOT NULL,
              size        INTEGER NOT NULL,
+             allocated   INTEGER NOT NULL DEFAULT 0,
              mtime       INTEGER,
              atime       INTEGER,
              uid         INTEGER,
@@ -145,7 +156,11 @@ pub fn finish_snapshot(
 /// Read one snapshot by id, or the newest snapshot when `id` is `None`.
 pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != SCHEMA_VERSION {
+    // Version 2 has the same `snapshot` and size/kind/path columns used by the
+    // diff engine; only `entry.allocated` was added in version 3. Keep old
+    // snapshots readable so a database does not have to be rescanned just to
+    // compare it.
+    if version != SCHEMA_VERSION && version != 2 {
         return Err(format!(
             "{} has snapshot format version {version}, but this build expects {SCHEMA_VERSION}; \
              re-scan the tree with this build",
@@ -332,5 +347,70 @@ mod tests {
         conn.pragma_update(None, "user_version", 99).unwrap();
         let err = ensure_schema(&conn).unwrap_err().to_string();
         assert!(err.contains("format version 99"));
+    }
+
+    #[test]
+    fn migrates_version_2_with_an_allocated_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER
+             );
+             INSERT INTO entry (snapshot_id, path, kind, size)
+                  VALUES (1, 'old.bin', 0, 10);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+        ensure_schema(&conn).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let allocated: i64 = conn
+            .query_row(
+                "SELECT allocated FROM entry WHERE path = 'old.bin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(allocated, 0);
+    }
+
+    #[test]
+    fn reads_version_2_snapshots_without_rescanning() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id           INTEGER PRIMARY KEY,
+                 root         TEXT NOT NULL,
+                 scanned_at   INTEGER NOT NULL,
+                 host         TEXT,
+                 tool_version TEXT NOT NULL,
+                 duration_ms  INTEGER NOT NULL,
+                 entry_count  INTEGER NOT NULL,
+                 total_bytes  INTEGER NOT NULL,
+                 error_count  INTEGER NOT NULL
+             );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, error_count)
+             VALUES (1, '/data', 10, 'host', '0.1.0', 5, 1, 10, 0);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+        let meta = read_snapshot(&conn, None).unwrap();
+        assert_eq!(meta.root, "/data");
+        assert_eq!(meta.entry_count, 1);
     }
 }

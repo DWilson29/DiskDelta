@@ -1,6 +1,7 @@
 //! DiskDelta library: scanner, snapshot store, diff engine, and fixtures.
 
 pub mod diff;
+pub mod exclude;
 pub mod scanner;
 pub mod store;
 pub mod synth;
