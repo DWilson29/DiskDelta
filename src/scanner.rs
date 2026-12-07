@@ -197,10 +197,25 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
     let (sender, receiver) = sync_channel(WRITER_QUEUE_DEPTH);
     let db_path = options.db_path.clone();
     let root_text = options.root.to_string_lossy().into_owned();
+    let scan_options = store::encode_scan_options(
+        options.threads,
+        options.batch_size,
+        &options.excludes,
+        options.cross_mounts,
+    );
 
     let writer = thread::Builder::new()
         .name("diskdelta-writer".to_string())
-        .spawn(move || writer_loop(&db_path, &root_text, scanned_at, receiver, started))?;
+        .spawn(move || {
+            writer_loop(
+                &db_path,
+                &root_text,
+                scanned_at,
+                &scan_options,
+                receiver,
+                started,
+            )
+        })?;
 
     let walker = build_walker(
         &options.root,
@@ -322,6 +337,7 @@ fn writer_loop(
     db_path: &Path,
     root: &str,
     scanned_at: i64,
+    scan_options: &str,
     receiver: Receiver<WriterMsg>,
     started: Instant,
 ) -> Result<ScanStats> {
@@ -338,6 +354,7 @@ fn writer_loop(
             scanned_at,
             host: host.as_deref(),
             tool_version: env!("CARGO_PKG_VERSION"),
+            scan_options: Some(scan_options),
         },
     )?;
 
@@ -388,6 +405,10 @@ fn writer_loop(
         return Err("scan ended before the writer received a finish message".into());
     }
 
+    // Build the per-directory rollups inside the same transaction. The diff
+    // engine reads these instead of re-aggregating every entry row.
+    store::write_directory_rollups(&transaction, snapshot_id)?;
+
     let duration_ms = started.elapsed().as_millis() as i64;
     store::finish_snapshot(
         &transaction,
@@ -395,6 +416,7 @@ fn writer_loop(
         duration_ms,
         entries,
         total_bytes,
+        total_allocated,
         counters.errors,
     )?;
     transaction.commit()?;

@@ -2,15 +2,13 @@
 
 Fast filesystem snapshots that answer what grew, what is stale, and who owns it.
 
-This repository has completed the **Stage 2 scanner-hardening** work from
-[DiskDeltaRoadmap.md](DiskDeltaRoadmap.md): a parallel streaming scanner with hardlink
-deduplication, sparse-file accounting, mount-boundary control, glob excludes, and non-fatal
-error handling. The Stage 1 `scan`, `diff`, and `gen` commands are all still here.
-Implementation notes and test coverage are recorded in
-[STAGE2_SCANNER_HARDENING.md](STAGE2_SCANNER_HARDENING.md).
-
-New to Rust? [STAGE1_EXPLAINED.md](STAGE1_EXPLAINED.md) walks through the Stage 1 changes and
-the language features they use.
+This repository has completed the **Stage 2 MVP** work from
+[DiskDeltaRoadmap.md](DiskDeltaRoadmap.md): scanner hardening plus the persisted snapshot
+format and the diff engine. The scanner is parallel and streaming, with hardlink deduplication,
+sparse-file accounting, mount-boundary control, glob excludes, and non-fatal error handling.
+Snapshots store per-directory rollups and scan metadata, and diffs use those rollups to report
+growth and detected directory moves. The Stage 1 `scan`, `diff`, and `gen` commands are all
+still here.
 
 ## Build
 
@@ -99,10 +97,24 @@ total: 60.2 GB -> 60.3 GB (+32.0 MB)
           +32.0 MB  d000503  (23.4 MB -> 55.4 MB)
 ```
 
-Directories are ranked by growth of the files **directly inside them**, not by cumulative
-subtree totals. Cumulative totals always put a parent ahead of its children, which would hide
-the specific directory where the bytes landed. Ancestors are still printed as context with
-their cumulative totals.
+Directories are ranked by growth of the regular files **directly inside them**, not by
+cumulative subtree totals. Cumulative totals always put a parent ahead of its children, which
+would hide the specific directory where the bytes landed. Ancestors are still printed as context
+with their cumulative totals. Directory inode metadata is excluded from the ranking so moving a
+subtree does not make its old and new parents look like growers.
+
+When a directory disappears at one path and an identical subtree (same basename, byte total, and
+file count) appears at another path, the diff reports a move instead of unrelated growth and
+shrinkage:
+
+```text
+moved directories:
+  data/project -> archive/project  (2.0 KB, 1 file)
+```
+
+Move matching must be unique in both directions; ambiguous matches are left as an add and a
+remove. Nested matches are collapsed so a moved subtree is listed once. Moves are a summary in
+the normal tree output; flat CSV still shows the raw relocation rows.
 
 Options:
 
@@ -118,8 +130,9 @@ Flat CSV columns:
 path,old_bytes,new_bytes,delta_bytes
 ```
 
-Flat output is sorted by cumulative directory growth; snapshot metadata goes to stderr so
-stdout stays machine-readable.
+Flat output is sorted by cumulative directory growth; snapshot metadata and the move summary go
+to stderr so stdout stays machine-readable. Flat rows are the raw per-directory diffs, including
+both sides of a detected move.
 
 ### `gen`
 
@@ -177,23 +190,30 @@ generator as a user that can do so; the scanner records whatever UID/GID the fil
 
 ## Snapshot format
 
-Each `scan --out` appends one row to `snapshot` and one row per filesystem entry to `entry`.
-A snapshot is written in one transaction, so an interrupted scan leaves no partial snapshot.
-The database uses WAL mode and is checkpointed after the scan so the reported size covers the
-complete snapshot. `PRAGMA user_version` is the format version (currently `3`). Version 2
-databases are migrated in place by adding the `allocated` column with default `0`.
+Each `scan --out` appends one row to `snapshot`, one row per filesystem entry to `entry`, and
+one row per directory to `directory_rollup`. A snapshot is written in one transaction, so an
+interrupted scan leaves no partial snapshot. The database uses WAL mode and is checkpointed after
+the scan so the reported size covers the complete snapshot. `PRAGMA user_version` is the format
+version (currently `4`).
+
+The rollups are the fast path for `diff`. Each directory stores bytes and regular-file counts
+directly inside it (`own_*`) and cumulatively for its subtree (`total_*`). `own_file_bytes`
+deliberately excludes directory inode metadata so the diff ranking reflects file growth, not
+metadata churn.
 
 ```sql
 CREATE TABLE snapshot (
-    id           INTEGER PRIMARY KEY,
-    root         TEXT NOT NULL,
-    scanned_at   INTEGER NOT NULL,  -- unix seconds
-    host         TEXT,
-    tool_version TEXT NOT NULL,
-    duration_ms  INTEGER NOT NULL,
-    entry_count  INTEGER NOT NULL,
-    total_bytes  INTEGER NOT NULL,
-    error_count  INTEGER NOT NULL
+    id              INTEGER PRIMARY KEY,
+    root            TEXT NOT NULL,
+    scanned_at      INTEGER NOT NULL,  -- unix seconds
+    host            TEXT,
+    tool_version    TEXT NOT NULL,
+    duration_ms     INTEGER NOT NULL,
+    entry_count     INTEGER NOT NULL,
+    total_bytes     INTEGER NOT NULL,
+    total_allocated INTEGER NOT NULL,  -- allocated bytes across all entries
+    error_count     INTEGER NOT NULL,
+    scan_options    TEXT               -- JSON: threads, batch_size, cross_mounts, excludes
 );
 
 CREATE TABLE entry (
@@ -209,23 +229,48 @@ CREATE TABLE entry (
 );
 
 CREATE INDEX entry_snapshot_path ON entry(snapshot_id, path);
+
+CREATE TABLE directory_rollup (
+    snapshot_id    INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+    path           TEXT NOT NULL,   -- snapshot-relative directory path
+    own_bytes      INTEGER NOT NULL,
+    total_bytes    INTEGER NOT NULL,
+    own_files      INTEGER NOT NULL,
+    total_files    INTEGER NOT NULL,
+    own_file_bytes INTEGER NOT NULL,
+    PRIMARY KEY (snapshot_id, path)
+) WITHOUT ROWID;
 ```
+
+Versions 2 and 3 are migrated in place when a database is opened for writing: version 2 gains the
+`entry.allocated` column, and both gain `total_allocated`, `scan_options`, and the rollup table.
+Snapshots that predate version 4 have no rollup rows, so `diff` falls back to aggregating entries
+for them. Re-scan a tree to get the fast path; nothing needs to be deleted first.
 
 Useful queries:
 
 ```sh
-sqlite3 snapshots.db 'SELECT id, root, entry_count, total_bytes FROM snapshot;'
+sqlite3 snapshots.db 'SELECT id, root, entry_count, total_bytes, scan_options FROM snapshot;'
 sqlite3 snapshots.db \
   'SELECT path, size, allocated FROM entry WHERE snapshot_id = 1 ORDER BY size DESC LIMIT 10;'
+sqlite3 snapshots.db \
+  'SELECT path, own_bytes, total_bytes, own_files, total_files
+     FROM directory_rollup WHERE snapshot_id = 1 ORDER BY total_bytes DESC LIMIT 10;'
 ```
 
 ## Diff semantics
 
-- Entries are aggregated into per-directory totals at diff time. `own` is the size of entries
-  directly inside a directory; `totals` includes all descendants.
+- Diffs read the per-directory rollups written at scan time. Snapshots older than format version 4
+  fall back to aggregating `entry` rows, which is correct but slower.
+- `own` is the size of entries directly inside a directory; `totals` includes all descendants.
 - A directory's cumulative total does **not** include its own inode metadata size; that size is
   counted in its parent, matching the snapshot's flat entry sum.
+- The tree is ranked by `own_file_bytes`, the apparent bytes of regular files directly inside each
+  directory. Symlinks and special files still contribute to cumulative totals but not to ranking.
 - Directories present in only one snapshot are handled as added or removed.
+- A directory that vanished at one path and reappeared unchanged elsewhere is reported as a move
+  when the basename, byte total, and file count match uniquely in both directions. Nested matches
+  are collapsed so a moved subtree is listed once.
 - Empty directories and directories with no changed entries still appear when relevant.
 
 ## Tests
@@ -236,10 +281,15 @@ cargo test
 
 Coverage includes:
 
-- directory rollup and empty-directory handling;
-- added, removed, and grown directories;
+- directory rollups, file counts, and empty-directory handling;
+- rollups matching the entry-aggregation fallback, and diffs still working after `entry` rows are
+  removed;
+- added, removed, grown, and moved directories;
+- ambiguous move rejection and top-level collapsing of nested moves;
 - top-selection and tree rendering;
 - CSV escaping;
+- snapshot metadata including serialized scan options;
+- schema migration from format versions 2 and 3 to 4, with old snapshots still diffable;
 - synthetic generation;
 - end-to-end scan + diff with the database inside the scanned tree;
 - mtime, atime, and UID/GID recorded per entry;
@@ -251,12 +301,11 @@ Coverage includes:
 - sparse files recording apparent and allocated sizes separately;
 - permission-denied directories counted without aborting the scan;
 - multi-batch streaming through the bounded writer queue;
-- schema migration from format version 2 to 3;
 - CLI smoke tests for `scan` and `diff`.
 
-## Stage 2 scanner hardening
+## Stage 2 implementations
 
-Implemented from the roadmap's "Scanner hardening" checklist:
+Scanner hardening, from the roadmap's checklist:
 
 | Requirement | Implementation |
 |---|---|
@@ -268,19 +317,29 @@ Implemented from the roadmap's "Scanner hardening" checklist:
 | Errors | Permission-denied and vanished entries are logged, counted, and omitted; the scan continues. |
 | Excludes | Repeatable `--exclude` globs, matched against names or root-relative paths and pruned before descent. |
 
-Still open in Stage 1/Stage 2 outside scanner hardening:
+Snapshot format and diff engine, from the rest of Stage 2:
+
+| Requirement | Implementation |
+|---|---|
+| Per-directory rollups | `directory_rollup` stores own and cumulative bytes plus regular-file counts for every directory, including empty leaves, inside the snapshot transaction. |
+| Snapshot metadata | `snapshot` records root, scan time, host, tool version, duration, entry/error counts, apparent and allocated totals, and JSON scan options (threads, batch size, cross-mounts, excludes). |
+| Format versioning | `PRAGMA user_version` is 4. Versions 2 and 3 migrate in place; old snapshots without rollups still diff via the entry fallback. |
+| Diff any two snapshots | Compare newest snapshots across two databases, or select snapshots by id in one database. |
+| Added, removed, and moved directories | Added/removed directories are zero-filled; unchanged relocated subtrees are detected as moves with unique matching and nested-match collapsing. |
+| Top N tree or flat CSV | Tree selection ranks by direct regular-file growth, with `--top` and `--flat` CSV output. |
+
+Still open in Stage 1/Stage 2 outside these implementations:
 
 - **Storage-format decision.** SQLite is the current store. The roadmap calls for a benchmark
   against Parquet + DuckDB on a 10M-file tree, then a written decision with measured write
   throughput, bytes per million files, diff time, and multi-snapshot query behavior. That
   comparison and write-up have not been done yet.
 - **Scale validation.** The design is bounded-memory, but this build has been sanity-checked on
-  small fixtures, not yet on 10M or 50M trees. See
-  [STAGE1_SCALE_TESTING.md](STAGE1_SCALE_TESTING.md).
+  small fixtures, not yet on 10M or 50M trees.
 - **Synthetic ownership.** The generator creates files as the current user; varied ownership
   needs root/chown.
-- **Stored per-directory rollups and richer snapshot metadata.** These are the remaining Stage 2
-  snapshot-format items; diffs still aggregate entries at diff time.
+- **Benchmarks against ncdu and dust.** The roadmap's Stage 2 tool comparison has not been run
+  yet.
 
 ## Notes and limitations
 
@@ -292,6 +351,8 @@ Still open in Stage 1/Stage 2 outside scanner hardening:
 - Allocated size is only measured directly on Unix. Other platforms fall back to apparent size.
 - Mount-boundary detection compares device IDs, so it is enforced on Unix. On other platforms the
   option is accepted but cannot distinguish volumes.
-- The diff loads entries for both snapshots to aggregate them. That is fine at POC scale; stored
-  rollups are still a Stage 2 follow-up so diffs do not re-aggregate millions of rows.
+- Diff ranking uses regular-file bytes directly inside each directory. Symlink and special-file
+  sizes still count toward cumulative totals but do not affect which directories are selected.
+- Move detection is conservative: it requires a unique basename/byte/file-count match and does
+  not detect renames that also changed the subtree.
 - Owner resolution to names, teams, and stable display labels is Stage 3.

@@ -8,12 +8,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 
-use crate::{parent_dir, Result, KIND_DIR};
+use crate::{parent_dir, Result, KIND_DIR, KIND_FILE};
 
 /// Bump this when the on-disk schema changes in a way old snapshots cannot read.
-pub const SCHEMA_VERSION: i64 = 3;
+///
+/// Version 4 adds per-directory rollups (`directory_rollup`) and richer
+/// snapshot metadata (`total_allocated`, `scan_options`). Versions 2 and 3 are
+/// migrated in place when a database is opened for writing, and remain readable
+/// (with a slower entry-aggregating diff) when opened read-only.
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub const ENTRY_COLUMNS: &str =
     "snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid";
@@ -23,6 +29,8 @@ pub struct NewSnapshot<'a> {
     pub scanned_at: i64,
     pub host: Option<&'a str>,
     pub tool_version: &'a str,
+    /// Compact JSON description of the options used for this scan.
+    pub scan_options: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +43,11 @@ pub struct SnapshotMeta {
     pub duration_ms: i64,
     pub entry_count: u64,
     pub total_bytes: u64,
+    pub total_allocated_bytes: u64,
     pub error_count: u64,
+    /// Compact JSON description of the options used for this scan, if the
+    /// snapshot was written by a version-4-or-newer build.
+    pub scan_options: Option<String>,
 }
 
 pub fn open_read(path: &Path) -> Result<Connection> {
@@ -52,41 +64,77 @@ pub fn configure_write(conn: &Connection) -> Result<()> {
          PRAGMA cache_size = -131072;
          PRAGMA busy_timeout = 5000;",
     )?;
+
+    // Rollup building groups entries by their parent directory. Registering the
+    // path helper lets SQLite do that grouping inside a single statement instead
+    // of loading every entry into Rust memory.
+    conn.create_scalar_function(
+        "parent_dir",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let path: String = context.get(0)?;
+            Ok(parent_dir(&path).to_string())
+        },
+    )?;
+
     Ok(())
 }
 
 pub fn ensure_schema(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 0 && version != SCHEMA_VERSION {
-        // Version 2 snapshots predate the `allocated` column. Add it in place
-        // so an old database can still be appended to without a full rescan.
-        if version == 2 {
+    if version != 0 && !(2..=SCHEMA_VERSION).contains(&version) {
+        return Err(format!(
+            "{} has snapshot format version {version}, but this build expects {SCHEMA_VERSION}; \
+             re-scan the tree with this build",
+            database_path(conn)
+        )
+        .into());
+    }
+
+    // Version 2 snapshots predate the `allocated` column. Add it in place so an
+    // old database can still be appended to without a full rescan. The column
+    // checks make a migration that was interrupted after its ALTER statements
+    // safe to retry.
+    if version == 2 && !has_column(conn, "entry", "allocated")? {
+        conn.execute_batch(
+            "ALTER TABLE entry
+                 ADD COLUMN allocated INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+
+    // Versions 2 and 3 predate the richer snapshot metadata. The per-directory
+    // rollups are deliberately not backfilled: old snapshots keep working via
+    // the entry-aggregating fallback in `load_dir_sizes`, and new scans get the
+    // fast path.
+    if version == 2 || version == 3 {
+        if !has_column(conn, "snapshot", "total_allocated")? {
             conn.execute_batch(
-                "ALTER TABLE entry
-                     ADD COLUMN allocated INTEGER NOT NULL DEFAULT 0;
-                 PRAGMA user_version = 3;",
+                "ALTER TABLE snapshot
+                     ADD COLUMN total_allocated INTEGER NOT NULL DEFAULT 0;",
             )?;
-        } else {
-            return Err(format!(
-                "{} has snapshot format version {version}, but this build expects {SCHEMA_VERSION}; \
-                 re-scan the tree with this build",
-                database_path(conn)
-            )
-            .into());
+        }
+        if !has_column(conn, "snapshot", "scan_options")? {
+            conn.execute_batch(
+                "ALTER TABLE snapshot
+                     ADD COLUMN scan_options TEXT;",
+            )?;
         }
     }
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS snapshot (
-             id           INTEGER PRIMARY KEY,
-             root         TEXT NOT NULL,
-             scanned_at   INTEGER NOT NULL,
-             host         TEXT,
-             tool_version TEXT NOT NULL,
-             duration_ms  INTEGER NOT NULL,
-             entry_count  INTEGER NOT NULL,
-             total_bytes  INTEGER NOT NULL,
-             error_count  INTEGER NOT NULL
+             id              INTEGER PRIMARY KEY,
+             root            TEXT NOT NULL,
+             scanned_at      INTEGER NOT NULL,
+             host            TEXT,
+             tool_version    TEXT NOT NULL,
+             duration_ms     INTEGER NOT NULL,
+             entry_count     INTEGER NOT NULL,
+             total_bytes     INTEGER NOT NULL,
+             total_allocated INTEGER NOT NULL DEFAULT 0,
+             error_count     INTEGER NOT NULL,
+             scan_options    TEXT
          );
          CREATE TABLE IF NOT EXISTS entry (
              snapshot_id INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
@@ -100,13 +148,35 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
              gid         INTEGER
          );
          CREATE INDEX IF NOT EXISTS entry_snapshot_path
-             ON entry(snapshot_id, path);",
+             ON entry(snapshot_id, path);
+         CREATE TABLE IF NOT EXISTS directory_rollup (
+             snapshot_id    INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
+             path           TEXT NOT NULL,
+             own_bytes      INTEGER NOT NULL,
+             total_bytes    INTEGER NOT NULL,
+             own_files      INTEGER NOT NULL,
+             total_files    INTEGER NOT NULL,
+             own_file_bytes INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (snapshot_id, path)
+         ) WITHOUT ROWID;",
     )?;
 
-    if version == 0 {
+    if version != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn database_path(conn: &Connection) -> String {
@@ -118,13 +188,15 @@ fn database_path(conn: &Connection) -> String {
 pub fn insert_snapshot(tx: &Transaction<'_>, meta: &NewSnapshot<'_>) -> Result<i64> {
     tx.execute(
         "INSERT INTO snapshot
-             (root, scanned_at, host, tool_version, duration_ms, entry_count, total_bytes, error_count)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0)",
+             (root, scanned_at, host, tool_version, duration_ms, entry_count, total_bytes,
+              total_allocated, error_count, scan_options)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0, ?5)",
         params![
             meta.root,
             meta.scanned_at,
             meta.host,
             meta.tool_version,
+            meta.scan_options,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -136,16 +208,19 @@ pub fn finish_snapshot(
     duration_ms: i64,
     entry_count: u64,
     total_bytes: u64,
+    total_allocated: u64,
     error_count: u64,
 ) -> Result<()> {
     tx.execute(
         "UPDATE snapshot
-            SET duration_ms = ?1, entry_count = ?2, total_bytes = ?3, error_count = ?4
-          WHERE id = ?5",
+            SET duration_ms = ?1, entry_count = ?2, total_bytes = ?3,
+                total_allocated = ?4, error_count = ?5
+          WHERE id = ?6",
         params![
             duration_ms,
             entry_count as i64,
             total_bytes as i64,
+            total_allocated as i64,
             error_count as i64,
             snapshot_id,
         ],
@@ -156,11 +231,10 @@ pub fn finish_snapshot(
 /// Read one snapshot by id, or the newest snapshot when `id` is `None`.
 pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // Version 2 has the same `snapshot` and size/kind/path columns used by the
-    // diff engine; only `entry.allocated` was added in version 3. Keep old
-    // snapshots readable so a database does not have to be rescanned just to
-    // compare it.
-    if version != SCHEMA_VERSION && version != 2 {
+    // Versions 2 and 3 have the same size/kind/path columns used by the diff
+    // engine. Keep them readable so a database does not have to be rescanned
+    // just to compare it; the newer metadata columns are reported as defaults.
+    if !(2..=SCHEMA_VERSION).contains(&version) {
         return Err(format!(
             "{} has snapshot format version {version}, but this build expects {SCHEMA_VERSION}; \
              re-scan the tree with this build",
@@ -169,13 +243,24 @@ pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta>
         .into());
     }
 
-    let sql = match id {
-        Some(_) => {
+    let modern = version >= 4;
+    let sql = match (id, modern) {
+        (Some(_), true) => {
+            "SELECT id, root, scanned_at, host, tool_version, duration_ms,
+                    entry_count, total_bytes, total_allocated, error_count, scan_options
+               FROM snapshot WHERE id = ?1"
+        }
+        (None, true) => {
+            "SELECT id, root, scanned_at, host, tool_version, duration_ms,
+                    entry_count, total_bytes, total_allocated, error_count, scan_options
+               FROM snapshot ORDER BY id DESC LIMIT 1"
+        }
+        (Some(_), false) => {
             "SELECT id, root, scanned_at, host, tool_version, duration_ms,
                     entry_count, total_bytes, error_count
                FROM snapshot WHERE id = ?1"
         }
-        None => {
+        (None, false) => {
             "SELECT id, root, scanned_at, host, tool_version, duration_ms,
                     entry_count, total_bytes, error_count
                FROM snapshot ORDER BY id DESC LIMIT 1"
@@ -183,6 +268,7 @@ pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta>
     };
 
     let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SnapshotMeta> {
+        let error_index = if modern { 9 } else { 8 };
         Ok(SnapshotMeta {
             id: row.get(0)?,
             root: row.get(1)?,
@@ -192,7 +278,13 @@ pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta>
             duration_ms: row.get(5)?,
             entry_count: row.get::<_, i64>(6)?.max(0) as u64,
             total_bytes: row.get::<_, i64>(7)?.max(0) as u64,
-            error_count: row.get::<_, i64>(8)?.max(0) as u64,
+            total_allocated_bytes: if modern {
+                row.get::<_, i64>(8)?.max(0) as u64
+            } else {
+                0
+            },
+            error_count: row.get::<_, i64>(error_index)?.max(0) as u64,
+            scan_options: if modern { row.get(10)? } else { None },
         })
     };
 
@@ -217,16 +309,91 @@ pub struct DirectorySizes {
     pub totals: HashMap<String, u64>,
     /// Size of entries directly inside each directory.
     pub own: HashMap<String, u64>,
+    /// Number of regular files beneath each directory.
+    pub total_files: HashMap<String, u64>,
+    /// Number of regular files directly inside each directory.
+    pub own_files: HashMap<String, u64>,
+    /// Apparent bytes of regular files directly inside each directory. This is
+    /// the ranking signal for `diff`: unlike `own`, it ignores directory inode
+    /// metadata, so moving a subtree does not make its parents look like they
+    /// grew or shrank.
+    pub own_file_bytes: HashMap<String, u64>,
 }
 
-/// Aggregate apparent bytes for every directory in a snapshot.
+/// Load per-directory rollups for a snapshot.
 ///
-/// Both maps contain every directory (including empty ones and all ancestors)
+/// Snapshots written by this build read a compact rollup table instead of
+/// scanning every entry row, which keeps diffs fast on trees with tens of
+/// millions of files. Snapshots written before format version 4 (or databases
+/// where rollups are missing) fall back to the entry aggregation below.
+pub fn load_dir_sizes(conn: &Connection, snapshot_id: i64) -> Result<DirectorySizes> {
+    if let Some(sizes) = load_dir_sizes_from_rollups(conn, snapshot_id)? {
+        return Ok(sizes);
+    }
+    load_dir_sizes_from_entries(conn, snapshot_id)
+}
+
+fn load_dir_sizes_from_rollups(
+    conn: &Connection,
+    snapshot_id: i64,
+) -> Result<Option<DirectorySizes>> {
+    let table_exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+          WHERE type = 'table' AND name = 'directory_rollup'",
+        [],
+        |row| row.get(0),
+    )?;
+    if table_exists == 0 {
+        return Ok(None);
+    }
+
+    let mut statement = conn.prepare(
+        "SELECT path, own_bytes, total_bytes, own_files, total_files, own_file_bytes
+           FROM directory_rollup
+          WHERE snapshot_id = ?1",
+    )?;
+    let mut rows = statement.query([snapshot_id])?;
+    let mut sizes = DirectorySizes::default();
+
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        sizes
+            .own
+            .insert(path.clone(), row.get::<_, i64>(1)?.max(0) as u64);
+        sizes
+            .totals
+            .insert(path.clone(), row.get::<_, i64>(2)?.max(0) as u64);
+        sizes
+            .own_files
+            .insert(path.clone(), row.get::<_, i64>(3)?.max(0) as u64);
+        sizes
+            .total_files
+            .insert(path.clone(), row.get::<_, i64>(4)?.max(0) as u64);
+        sizes
+            .own_file_bytes
+            .insert(path, row.get::<_, i64>(5)?.max(0) as u64);
+    }
+
+    if sizes.totals.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sizes))
+    }
+}
+
+/// Entry-aggregating fallback used for snapshots that predate rollups.
+///
+/// Every map contains every directory (including empty ones and all ancestors)
 /// keyed by snapshot-relative path, with `"."` as the root. `own` is the size of
 /// entries directly in the directory; `totals` includes all descendants.
-pub fn load_dir_sizes(conn: &Connection, snapshot_id: i64) -> Result<DirectorySizes> {
+fn load_dir_sizes_from_entries(
+    conn: &Connection,
+    snapshot_id: i64,
+) -> Result<DirectorySizes> {
     let mut dirs: HashSet<String> = HashSet::new();
     let mut own: HashMap<String, u64> = HashMap::new();
+    let mut own_files: HashMap<String, u64> = HashMap::new();
+    let mut own_file_bytes: HashMap<String, u64> = HashMap::new();
 
     let mut statement =
         conn.prepare("SELECT path, kind, size FROM entry WHERE snapshot_id = ?1")?;
@@ -242,7 +409,11 @@ pub fn load_dir_sizes(conn: &Connection, snapshot_id: i64) -> Result<DirectorySi
             dirs.insert(path);
         }
         dirs.insert(parent.clone());
-        *own.entry(parent).or_insert(0) += size;
+        *own.entry(parent.clone()).or_insert(0) += size;
+        if kind == KIND_FILE {
+            *own_files.entry(parent.clone()).or_insert(0) += 1;
+            *own_file_bytes.entry(parent).or_insert(0) += size;
+        }
     }
 
     // Make sure every directory has all of its ancestors. Doing this once per
@@ -251,6 +422,8 @@ pub fn load_dir_sizes(conn: &Connection, snapshot_id: i64) -> Result<DirectorySi
     let known_dirs: Vec<String> = dirs.iter().cloned().collect();
     for dir in known_dirs {
         own.entry(dir.clone()).or_insert(0);
+        own_files.entry(dir.clone()).or_insert(0);
+        own_file_bytes.entry(dir.clone()).or_insert(0);
         let mut current = dir;
         while current != "." {
             current = parent_dir(&current).to_string();
@@ -261,28 +434,180 @@ pub fn load_dir_sizes(conn: &Connection, snapshot_id: i64) -> Result<DirectorySi
                 break;
             }
             own.entry(current.clone()).or_insert(0);
+            own_files.entry(current.clone()).or_insert(0);
+            own_file_bytes.entry(current.clone()).or_insert(0);
         }
     }
     dirs.insert(".".to_string());
     own.entry(".".to_string()).or_insert(0);
+    own_files.entry(".".to_string()).or_insert(0);
+    own_file_bytes.entry(".".to_string()).or_insert(0);
 
     // Roll child totals into their parents, deepest first.
     let mut ordered: Vec<String> = dirs.into_iter().collect();
     ordered.sort_by_key(|path| std::cmp::Reverse(crate::path_depth(path)));
 
     let mut totals = own.clone();
+    let mut total_files = own_files.clone();
     for dir in ordered {
         if dir == "." {
             continue;
         }
         let value = *totals.get(&dir).unwrap_or(&0);
+        let files = *total_files.get(&dir).unwrap_or(&0);
+        let parent = parent_dir(&dir).to_string();
         if value != 0 {
-            let parent = parent_dir(&dir).to_string();
-            *totals.entry(parent).or_insert(0) += value;
+            *totals.entry(parent.clone()).or_insert(0) += value;
+        }
+        if files != 0 {
+            *total_files.entry(parent).or_insert(0) += files;
         }
     }
 
-    Ok(DirectorySizes { totals, own })
+    Ok(DirectorySizes {
+        totals,
+        own,
+        total_files,
+        own_files,
+        own_file_bytes,
+    })
+}
+
+/// Build and persist the per-directory rollups for one snapshot.
+///
+/// This runs inside the snapshot's write transaction, after the entries are
+/// inserted. Aggregation happens in SQLite (grouping by `parent_dir(path)`), so
+/// memory stays bounded rather than growing with the number of directories.
+/// The recursive CTE rolls each directory's own size up through every ancestor,
+/// which yields cumulative totals without holding the tree in Rust memory.
+pub fn write_directory_rollups(tx: &Transaction<'_>, snapshot_id: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM directory_rollup WHERE snapshot_id = ?1",
+        [snapshot_id],
+    )?;
+
+    // Start with a row for every directory, including empty leaves.
+    tx.execute(
+        "INSERT INTO directory_rollup
+             (snapshot_id, path, own_bytes, total_bytes, own_files, total_files,
+              own_file_bytes)
+         SELECT ?1, path, 0, 0, 0, 0, 0
+           FROM entry
+          WHERE snapshot_id = ?1 AND kind = ?2",
+        params![snapshot_id, KIND_DIR],
+    )?;
+
+    // Add the entries directly inside each directory to that directory's own
+    // totals. Directory inode metadata size lands in the parent, matching the
+    // flat entry sum used by the diff engine. `own_file_bytes` tracks regular
+    // files alone and is the ranking signal for the diff tree.
+    tx.execute(
+        "INSERT INTO directory_rollup
+             (snapshot_id, path, own_bytes, total_bytes, own_files, total_files,
+              own_file_bytes)
+         SELECT ?1,
+                parent_dir(path),
+                SUM(size),
+                0,
+                SUM(CASE WHEN kind = ?2 THEN 1 ELSE 0 END),
+                0,
+                SUM(CASE WHEN kind = ?2 THEN size ELSE 0 END)
+           FROM entry
+          WHERE snapshot_id = ?1
+          GROUP BY parent_dir(path)
+         ON CONFLICT(snapshot_id, path) DO UPDATE SET
+             own_bytes = directory_rollup.own_bytes + excluded.own_bytes,
+             own_files = directory_rollup.own_files + excluded.own_files,
+             own_file_bytes = directory_rollup.own_file_bytes + excluded.own_file_bytes",
+        params![snapshot_id, KIND_FILE],
+    )?;
+
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS temp.rollup_totals;
+         CREATE TEMP TABLE rollup_totals (
+             path        TEXT PRIMARY KEY,
+             total_bytes INTEGER NOT NULL,
+             total_files INTEGER NOT NULL
+         );",
+    )?;
+
+    tx.execute(
+        "INSERT INTO rollup_totals (path, total_bytes, total_files)
+         WITH RECURSIVE rollup(path, bytes, files) AS (
+             SELECT path, own_bytes, own_files
+               FROM directory_rollup
+              WHERE snapshot_id = ?1
+             UNION ALL
+             SELECT parent_dir(path), bytes, files
+               FROM rollup
+              WHERE path <> '.'
+         )
+         SELECT path, SUM(bytes), SUM(files)
+           FROM rollup
+          GROUP BY path",
+        [snapshot_id],
+    )?;
+
+    tx.execute(
+        "UPDATE directory_rollup
+            SET total_bytes = (SELECT t.total_bytes
+                                 FROM rollup_totals t
+                                WHERE t.path = directory_rollup.path),
+                total_files = (SELECT t.total_files
+                                 FROM rollup_totals t
+                                WHERE t.path = directory_rollup.path)
+          WHERE snapshot_id = ?1",
+        [snapshot_id],
+    )?;
+
+    tx.execute_batch("DROP TABLE IF EXISTS temp.rollup_totals;")?;
+    Ok(())
+}
+
+/// Serialize the scan options into the compact JSON stored in
+/// `snapshot.scan_options`.
+pub fn encode_scan_options(
+    threads: Option<usize>,
+    batch_size: usize,
+    excludes: &[String],
+    cross_mounts: bool,
+) -> String {
+    let mut out = String::from("{\"threads\":");
+    match threads {
+        Some(threads) => out.push_str(&threads.to_string()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"batch_size\":");
+    out.push_str(&batch_size.to_string());
+    out.push_str(",\"cross_mounts\":");
+    out.push_str(if cross_mounts { "true" } else { "false" });
+    out.push_str(",\"excludes\":[");
+    for (index, pattern) in excludes.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, pattern);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -305,31 +630,27 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn directory_totals_include_children_and_empty_dirs() {
-        let conn = make_db();
-        let tx = conn.unchecked_transaction().unwrap();
-        let id = insert_snapshot(
-            &tx,
-            &NewSnapshot {
-                root: "/data",
-                scanned_at: 1,
-                host: Some("test"),
-                tool_version: "test",
-            },
-        )
-        .unwrap();
-        tx.commit().unwrap();
+    fn new_snapshot(options: Option<&str>) -> NewSnapshot<'_> {
+        NewSnapshot {
+            root: "/data",
+            scanned_at: 1,
+            host: Some("test"),
+            tool_version: "test",
+            scan_options: options,
+        }
+    }
 
-        insert_entry(&conn, id, ".", KIND_DIR, 64);
-        insert_entry(&conn, id, "a", KIND_DIR, 64);
-        insert_entry(&conn, id, "a/one.bin", crate::KIND_FILE, 100);
-        insert_entry(&conn, id, "a/b", KIND_DIR, 64);
-        insert_entry(&conn, id, "a/b/two.bin", crate::KIND_FILE, 200);
-        insert_entry(&conn, id, "empty", KIND_DIR, 64);
-        insert_entry(&conn, id, "root.bin", crate::KIND_FILE, 50);
+    fn seed_entries(conn: &Connection, id: i64) {
+        insert_entry(conn, id, ".", KIND_DIR, 64);
+        insert_entry(conn, id, "a", KIND_DIR, 64);
+        insert_entry(conn, id, "a/one.bin", KIND_FILE, 100);
+        insert_entry(conn, id, "a/b", KIND_DIR, 64);
+        insert_entry(conn, id, "a/b/two.bin", KIND_FILE, 200);
+        insert_entry(conn, id, "empty", KIND_DIR, 64);
+        insert_entry(conn, id, "root.bin", KIND_FILE, 50);
+    }
 
-        let sizes = load_dir_sizes(&conn, id).unwrap();
+    fn assert_expected_sizes(sizes: &DirectorySizes) {
         // `a` contains one.bin (100), b's metadata (64), and b's contents (200).
         assert_eq!(sizes.totals["a"], 364);
         assert_eq!(sizes.totals["a/b"], 200);
@@ -339,6 +660,77 @@ mod tests {
         // `own` counts only entries directly inside each directory.
         assert_eq!(sizes.own["."], 64 + 64 + 64 + 50);
         assert_eq!(sizes.own["a"], 100 + 64);
+        // File counts and file-only bytes cover regular files, cumulatively and
+        // directly; directory inode metadata is deliberately excluded.
+        assert_eq!(sizes.total_files["."], 3);
+        assert_eq!(sizes.total_files["a"], 2);
+        assert_eq!(sizes.own_files["a"], 1);
+        assert_eq!(sizes.total_files["empty"], 0);
+        assert_eq!(sizes.own_file_bytes["."], 50);
+        assert_eq!(sizes.own_file_bytes["a"], 100);
+        assert_eq!(sizes.own_file_bytes["a/b"], 200);
+        assert_eq!(sizes.own_file_bytes["empty"], 0);
+    }
+
+    #[test]
+    fn entry_fallback_includes_children_and_empty_dirs() {
+        let conn = make_db();
+        let tx = conn.unchecked_transaction().unwrap();
+        let id = insert_snapshot(&tx, &new_snapshot(None)).unwrap();
+        tx.commit().unwrap();
+
+        seed_entries(&conn, id);
+        // No rollups are written, so this exercises the pre-version-4 fallback.
+        let sizes = load_dir_sizes(&conn, id).unwrap();
+        assert_expected_sizes(&sizes);
+    }
+
+    #[test]
+    fn rollups_match_entry_aggregation_and_include_file_counts() {
+        let conn = make_db();
+        let tx = conn.unchecked_transaction().unwrap();
+        let id = insert_snapshot(&tx, &new_snapshot(None)).unwrap();
+        tx.commit().unwrap();
+
+        seed_entries(&conn, id);
+        let tx = conn.unchecked_transaction().unwrap();
+        write_directory_rollups(&tx, id).unwrap();
+        tx.commit().unwrap();
+
+        let sizes = load_dir_sizes(&conn, id).unwrap();
+        assert_expected_sizes(&sizes);
+
+        // The fast path really is populated for every directory, including the
+        // empty leaf.
+        let rollup_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM directory_rollup WHERE snapshot_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rollup_rows, 4);
+    }
+
+    #[test]
+    fn scan_options_are_serialized_as_escaped_json() {
+        let options = encode_scan_options(
+            Some(8),
+            1024,
+            &["*.tmp".to_string(), "data/\"odd\"\nname".to_string()],
+            true,
+        );
+        assert_eq!(
+            options,
+            "{\"threads\":8,\"batch_size\":1024,\"cross_mounts\":true,\
+             \"excludes\":[\"*.tmp\",\"data/\\\"odd\\\"\\nname\"]}"
+        );
+
+        let options = encode_scan_options(None, 2048, &[], false);
+        assert_eq!(
+            options,
+            "{\"threads\":null,\"batch_size\":2048,\"cross_mounts\":false,\"excludes\":[]}"
+        );
     }
 
     #[test]
@@ -350,10 +742,21 @@ mod tests {
     }
 
     #[test]
-    fn migrates_version_2_with_an_allocated_column() {
+    fn migrates_version_2_with_allocated_column_and_metadata() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE entry (
+            "CREATE TABLE snapshot (
+                 id           INTEGER PRIMARY KEY,
+                 root         TEXT NOT NULL,
+                 scanned_at   INTEGER NOT NULL,
+                 host         TEXT,
+                 tool_version TEXT NOT NULL,
+                 duration_ms  INTEGER NOT NULL,
+                 entry_count  INTEGER NOT NULL,
+                 total_bytes  INTEGER NOT NULL,
+                 error_count  INTEGER NOT NULL
+             );
+             CREATE TABLE entry (
                  snapshot_id INTEGER NOT NULL,
                  path        TEXT NOT NULL,
                  kind        INTEGER NOT NULL,
@@ -363,6 +766,10 @@ mod tests {
                  uid         INTEGER,
                  gid         INTEGER
              );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, error_count)
+             VALUES (1, '/data', 1, NULL, 'test', 0, 1, 10, 0);
              INSERT INTO entry (snapshot_id, path, kind, size)
                   VALUES (1, 'old.bin', 0, 10);
              PRAGMA user_version = 2;",
@@ -384,6 +791,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(allocated, 0);
+
+        // The newer metadata columns must exist after migration.
+        let total_allocated: i64 = conn
+            .query_row("SELECT total_allocated FROM snapshot LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        assert_eq!(total_allocated, 0);
+        conn.query_row("SELECT scan_options FROM snapshot LIMIT 1", [], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .unwrap();
+
+        // A migration that was interrupted after its ALTERs must be safe to
+        // retry even though the columns already exist.
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        ensure_schema(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migrates_version_3_and_keeps_old_snapshots_readable() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id           INTEGER PRIMARY KEY,
+                 root         TEXT NOT NULL,
+                 scanned_at   INTEGER NOT NULL,
+                 host         TEXT,
+                 tool_version TEXT NOT NULL,
+                 duration_ms  INTEGER NOT NULL,
+                 entry_count  INTEGER NOT NULL,
+                 total_bytes  INTEGER NOT NULL,
+                 error_count  INTEGER NOT NULL
+             );
+             CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 allocated   INTEGER NOT NULL DEFAULT 0,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER
+             );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, error_count)
+             VALUES (1, '/data', 10, 'host', '0.1.0', 5, 2, 30, 0);
+             INSERT INTO entry (snapshot_id, path, kind, size, allocated)
+                  VALUES (1, '.', 1, 0, 0),
+                         (1, 'legacy.bin', 0, 30, 0);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+        ensure_schema(&conn).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // No rollups existed for the old snapshot, so the fallback must still
+        // produce the directory totals.
+        let sizes = load_dir_sizes(&conn, 1).unwrap();
+        assert_eq!(sizes.totals["."], 30);
+        assert_eq!(sizes.total_files["."], 1);
+
+        let meta = read_snapshot(&conn, Some(1)).unwrap();
+        assert_eq!(meta.total_allocated_bytes, 0);
+        assert_eq!(meta.scan_options, None);
     }
 
     #[test]

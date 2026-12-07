@@ -449,6 +449,15 @@ fn run_diff(command: DiffCommand) -> Result<(), String> {
     let new_sizes = store::load_dir_sizes(&new_connection, new_meta.id).map_err(|e| e.to_string())?;
     let changes = diff::compute_changes(&old_sizes, &new_sizes);
 
+    let moves = diff::render_moves(&changes);
+    // Moves have a delta on both sides but no net change; they should not keep
+    // a tree of unrelated zero-delta ancestors on screen.
+    let has_growth = changes
+        .iter()
+        .any(|change| {
+            change.delta != 0 && change.moved_from.is_none() && change.moved_to.is_none()
+        });
+
     if command.flat {
         eprintln!(
             "old: snapshot #{}  root={}  scanned_at={}",
@@ -458,6 +467,10 @@ fn run_diff(command: DiffCommand) -> Result<(), String> {
             "new: snapshot #{}  root={}  scanned_at={}",
             new_meta.id, new_meta.root, new_meta.scanned_at
         );
+        // Keep stdout machine-readable; move notes go to stderr.
+        if !moves.is_empty() {
+            eprint!("{moves}");
+        }
         print!("{}", diff::render_flat(&changes, command.top));
         return Ok(());
     }
@@ -481,12 +494,21 @@ fn run_diff(command: DiffCommand) -> Result<(), String> {
     }
     println!();
 
-    if changes.iter().all(|change| change.delta == 0) {
+    if !has_growth && moves.is_empty() {
         println!("no size changes between these snapshots");
         return Ok(());
     }
 
-    print!("{}", diff::render_tree(&changes, command.top));
+    if !moves.is_empty() {
+        print!("{moves}");
+        if has_growth {
+            println!();
+        }
+    }
+
+    if has_growth {
+        print!("{}", diff::render_tree(&changes, command.top));
+    }
     Ok(())
 }
 
