@@ -17,6 +17,26 @@ cargo build --release
 # binary: target/release/diskdelta
 ```
 
+## Releases
+
+CI builds and tests on Linux, macOS, and Windows for every push to `main` and every pull
+request. To publish a release, bump `version` in `Cargo.toml`, commit, and push a matching tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The release workflow refuses tags that do not match the `Cargo.toml` version, creates a GitHub
+Release with generated notes, and attaches prebuilt binaries for:
+
+- Linux x86_64 and aarch64
+- macOS x86_64 and aarch64 (Apple Silicon)
+- Windows x86_64
+
+Each archive includes the `diskdelta` binary, `LICENSE`, and `README.md`, with a SHA-256
+checksum alongside it.
+
 ## Usage
 
 ### `scan`
