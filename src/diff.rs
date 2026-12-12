@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::store::DirectorySizes;
-use crate::{human_bytes, human_bytes_signed, parent_dir, path_name};
+use crate::{csv_field, human_bytes, human_bytes_signed, parent_dir, path_name};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirChange {
@@ -328,14 +328,6 @@ pub fn render_moves(changes: &[DirChange]) -> String {
         );
     }
     out
-}
-
-fn csv_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
 }
 
 #[cfg(test)]

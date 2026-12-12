@@ -61,12 +61,28 @@ Benchmarked on [hardware description] against [dataset description].
 - Diff of two snapshots completed in [N] seconds
 - Compared with ncdu and dust: [N]x faster or [N]x smaller footprint
 
+The current `scan` and `diff` commands already print these measurements; the benchmark run and
+the ncdu/dust comparison are still open.
+
 ### Roadmap
 
 1. Scanner, snapshot format, and diff command (MVP)
 2. Stale-data reports with owner attribution
 3. Watch mode and alerting
 4. NTFS MFT and USN journal fast path
+
+### Current status
+
+| Stage | Status | Notes |
+|---|---|---|
+| 0. Feasibility spike | Complete | `scan` writes SQLite snapshots and reports throughput, peak RSS, and database size. |
+| 1. POC | Complete | Parallel scanner, synthetic generator, `scan`, and `diff` are implemented. The SQLite-versus-Parquet decision benchmark is still open. |
+| 2. MVP | Complete | Scanner hardening, per-directory rollups, format versioning, move-aware diffs, and flat CSV are implemented. The 50M-tree validation and ncdu/dust comparison are still open. |
+| 3. Stale data and owner attribution | In progress | Stale reports, cached Unix UID resolution, atime detection with mtime fallback, and terminal/CSV output are implemented. LDAP, Windows SID lookup, team mapping, the HTML reporter, and 10M-tree validation remain. |
+| 4. Watch mode and alerting | Planned | Not started. |
+| 5. NTFS fast path | Optional | Not started. |
+| 6. Release polish | Partially started | CI builds and tag-driven releases exist. Property tests, final benchmark documentation, and remaining packaging polish are open. |
+
 ### What has to be true at release
 
 DiskDelta has to do four things:
@@ -76,7 +92,7 @@ DiskDelta has to do four things:
 3. Diff any two snapshots into a "what grew" tree.
 4. Attribute both growth and stale data to owners people can recognize.
 
-The Windows NTFS fast path is explicitly a stretch goal in your doc, so I've treated it as optional.
+The Windows NTFS fast path is explicitly a stretch goal in this roadmap, so I've treated it as optional.
 
 ### Stage 0: Feasibility spike (2–3 days)
 
@@ -88,8 +104,8 @@ The Windows NTFS fast path is explicitly a stretch goal in your doc, so I've tre
 
 **Learn:**
 
-- Whether traversal or database writes is the bottleneck.
-- How much of the time is `stat` calls versus directory reads.
+- Whether traversal or database writes are the bottleneck.
+- How much of the time goes to `stat` calls versus directory reads.
 - How `jwalk` and `ignore` compare on your hardware.
 
 **Exit:** you have baseline numbers on a tree of at least 1M files, and you know which of the two is the bottleneck.
@@ -116,7 +132,7 @@ Write the decision down with the numbers. It becomes your "one hard design decis
 
 ### Stage 2: MVP (2–3 weeks)
 
-This is item 1 of your roadmap.
+This is roadmap item 1.
 
 **Scanner hardening:**
 
@@ -145,7 +161,7 @@ This is item 1 of your roadmap.
 - Compare against `ncdu` and `dust` on the same trees, measuring wall time and memory.
 - Be honest about what each tool does. They don't do the same job, and a fair comparison is more credible than a flattering one.
 
-**Exit:** the first three Results bullets in your doc (scan speed, snapshot size per million files, diff time) are filled with measured numbers.
+**Exit:** the first three Results bullets in this roadmap (scan speed, snapshot size per million files, diff time) are filled with measured numbers.
 
 ### Stage 3: Stale data and owner attribution (about 2 weeks)
 
@@ -202,6 +218,9 @@ Stopping after part 1 is a legitimate outcome: fast full scans alone are impress
 
 ### Timeline summary
 
+Stages 0–4 plus Stage 6 form the portable release path. Stage 5 is optional and can be scheduled
+before or after Stage 6.
+
 |Stage|Effort|Cumulative|
 |---|---|---|
 |0. Spike|2–3 days|~0.5 wk|
@@ -212,7 +231,7 @@ Stopping after part 1 is a legitimate outcome: fast full scans alone are impress
 |6. Release polish|~1 wk|~8.5 wks|
 |5. NTFS (optional)|3–5 wks|~12–14 wks|
 
-A complete release without NTFS takes roughly 8–9 weeks. With NTFS it's roughly 12–14.
+A complete release without NTFS takes roughly 8–9 weeks; with NTFS, roughly 12–14 weeks.
 
 ### Risks to watch
 
@@ -226,4 +245,4 @@ A complete release without NTFS takes roughly 8–9 weeks. With NTFS it's roughl
 
 - Is Windows a requirement from the start, or can the first release be Linux and macOS?
 - Do you have a large real filesystem to benchmark on, or only synthetic data?
-- Is this primarily a CLI tool, or do you also want a web or desktop front end? The doc only mentions terminal, CSV, and HTML output, so I assumed CLI only.
+- Is this primarily a CLI tool, or do you also want a web or desktop front end? This roadmap only mentions terminal, CSV, and HTML output, so I assumed CLI only.

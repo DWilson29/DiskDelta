@@ -2,7 +2,9 @@
 
 pub mod diff;
 pub mod exclude;
+pub mod owners;
 pub mod scanner;
+pub mod stale;
 pub mod store;
 pub mod synth;
 
@@ -94,6 +96,15 @@ pub fn human_bytes_signed(value: i128) -> String {
         format!("-{}", human_bytes(value.unsigned_abs() as u64))
     } else {
         format!("+{}", human_bytes(value as u64))
+    }
+}
+
+/// Quote a field for CSV output when it contains a comma, quote, or newline.
+pub fn csv_field(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }
 

@@ -10,6 +10,11 @@ Snapshots store per-directory rollups and scan metadata, and diffs use those rol
 growth and detected directory moves. The Stage 1 `scan`, `diff`, and `gen` commands are all
 still here.
 
+The **Stage 3 stale-report** slice is also implemented: a configurable age threshold,
+grouping by owner and then top-level directory, reclaimable-capacity estimates, atime
+reliability detection with an mtime fallback, and terminal plus CSV output. The rest of Stage 3
+(LDAP and Windows SID owner resolution, team mapping, and the HTML reporter) remains open.
+
 ## Build
 
 ```sh
@@ -153,6 +158,66 @@ path,old_bytes,new_bytes,delta_bytes
 Flat output is sorted by cumulative directory growth; snapshot metadata and the move summary go
 to stderr so stdout stays machine-readable. Flat rows are the raw per-directory diffs, including
 both sides of a detected move.
+
+### `stale`
+
+Report files that have not been touched for a configurable period, grouped by owner and then by
+top-level directory:
+
+```sh
+diskdelta stale snapshots.db --older-than 365d
+```
+
+```text
+snapshot #1  root=/data/share  scanned_at=1796356361
+stale threshold: 365d (31536000s), evaluated at scan time
+time field: mtime
+atime: unreliable (/data is mounted relatime, so atime is updated only in limited cases)
+  using mtime for staleness; this report does not silently trust atime
+reclaimable: 3.2 TB allocated (3.6 TB apparent) across 482,193 files
+
+Finance (uid 1003)  2.1 TB  301,004 files
+  projects             1.5 TB  210,000 files
+  archive            620.0 GB   91,004 files
+uid:4042 [unresolved]  1.1 TB  181,189 files
+  exports              1.1 TB  181,189 files
+```
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--id <n>` | Snapshot id to read (default: newest in the database) |
+| `--older-than <age>` | Staleness threshold (default `365d`); accepts `d`, `w`, `m` (30 days), `y` (365 days) |
+| `--time-field <field>` | Force `atime` or `mtime` instead of using the automatic choice |
+| `--top <n>` | Number of owner groups to show (default 20, `0` = unlimited) |
+| `--top-dirs <n>` | Top-level directories per owner (default 20, `0` = unlimited) |
+| `--csv` | Emit one row per owner/directory group instead of the terminal summary |
+
+CSV columns:
+
+```csv
+owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes
+```
+
+Snapshot metadata and atime warnings go to stderr in CSV mode, so stdout stays machine-readable.
+Only regular files are counted. Reclaimable capacity uses allocated bytes, because sparse files
+can be much larger apparent than the blocks they occupy; if a snapshot has no allocated sizes
+(for example an older or non-Unix snapshot), the report falls back to apparent bytes and says so.
+
+**Staleness is measured at the snapshot's scan time**, not at report time. A snapshot taken a
+year ago keeps the meaning it had when it was written.
+
+**Access-time caveat.** Many filesystems mount with `noatime` or `relatime`, which makes atime
+unreliable. On Linux the report checks `/proc/mounts` for the snapshot root's mount options; on
+other platforms it compares atime and mtime across the sampled files. Unless `--time-field atime`
+is forced, it falls back to mtime when atime looks unreliable and prints the reason in the report.
+The roadmap calls this out because silently labeling live data as stale would damage trust in the
+tool.
+
+Owners are resolved once per distinct UID from the system user database. A UID with no account
+entry is shown as `uid:<n> [unresolved]`, keeping orphaned data visible as its own cleanup
+target. Team mapping, LDAP, and Windows SID resolution are the remaining owner-resolver work.
 
 ### `gen`
 
@@ -321,7 +386,11 @@ Coverage includes:
 - sparse files recording apparent and allocated sizes separately;
 - permission-denied directories counted without aborting the scan;
 - multi-batch streaming through the bounded writer queue;
-- CLI smoke tests for `scan` and `diff`.
+- stale reports grouping by owner and top-level directory at a configurable threshold;
+- atime selection with per-entry and whole-snapshot mtime fallback;
+- reclaimable capacity using allocated bytes, falling back to apparent bytes;
+- unresolved owners kept as their own group;
+- CLI smoke tests for `scan`, `diff`, and `stale` (terminal and CSV).
 
 ## Stage 2 implementations
 
@@ -361,18 +430,46 @@ Still open in Stage 1/Stage 2 outside these implementations:
 - **Benchmarks against ncdu and dust.** The roadmap's Stage 2 tool comparison has not been run
   yet.
 
+## Stage 3 implementations
+
+The stale-report slice from the roadmap:
+
+| Requirement | Implementation |
+|---|---|
+| Configurable threshold | `--older-than` accepts `d`, `w`, `m` (30 days), and `y` (365 days); the default is `365d`. Ages are measured at the snapshot's scan time. |
+| Group by owner, then top-level directory | One snapshot query streams stale regular files into per-UID groups, each with per-first-path-component subgroups; terminal output shows a two-level report and CSV emits one row per group. |
+| Estimate reclaimable capacity | Sums allocated bytes, which reflects blocks actually freed; falls back to apparent bytes with a note when the snapshot has no allocated sizes. |
+| Owner resolution foundation | UIDs resolve once each through the system user database and are cached. Orphaned UIDs become `uid:<n> [unresolved]` groups; missing ownership becomes `unknown owner`. |
+| Atime caveat | Reads `/proc/mounts` on Linux for `noatime`/`relatime`/`lazytime`/`strictatime`; otherwise compares atime with mtime across the snapshot. Falls back to mtime unless `--time-field` overrides it, and prints the reason. |
+| Terminal and CSV output | Human-readable summary or machine-readable CSV, with metadata and warnings on stderr in CSV mode. |
+
+Still open in Stage 3:
+
+- **Full owner resolver.** Windows SID lookup, optional LDAP, and a team/department mapping config
+  are not implemented; only Unix UID-to-name resolution is present.
+- **HTML reporter.** The terminal and CSV reporters are implemented; the static self-contained
+  HTML report is not.
+- **Atime detection breadth.** Mount-option detection is Linux-only. Other platforms use the
+  atime-versus-mtime heuristic and label the result as a suspicion rather than a proven mount
+  fact.
+- **Scale validation.** The report streams files instead of holding them in memory, but it has
+  only been exercised on small fixtures so far.
+
 ## Notes and limitations
 
 - Paths are stored as UTF-8 text, so non-UTF-8 filenames are lossy.
-- `atime` is recorded but may be unreliable on `relatime`/`noatime` mounts; stale-data reporting
-  (Stage 3) must detect and explain this rather than silently mislabeling live data.
+- `atime` is recorded but may be unreliable on `relatime`/`noatime` mounts. `stale` detects this
+  from the Linux mount table or from the atime-versus-mtime distribution, falls back to mtime by
+  default, and states the reason in the report rather than silently mislabeling live data.
 - With hardlinks, the first path the walk visits receives the bytes and later links get zero. This
   matches `du`, but which path "owns" the bytes can vary between runs.
-- Allocated size is only measured directly on Unix. Other platforms fall back to apparent size.
+- Allocated size is only measured directly on Unix. Other platforms fall back to apparent size,
+  and `stale` reports reclaimable capacity as apparent bytes when allocated sizes are absent.
 - Mount-boundary detection compares device IDs, so it is enforced on Unix. On other platforms the
   option is accepted but cannot distinguish volumes.
 - Diff ranking uses regular-file bytes directly inside each directory. Symlink and special-file
   sizes still count toward cumulative totals but do not affect which directories are selected.
 - Move detection is conservative: it requires a unique basename/byte/file-count match and does
   not detect renames that also changed the subtree.
-- Owner resolution to names, teams, and stable display labels is Stage 3.
+- `stale` counts regular files only; symlinks and special files are not included in reclaimable
+  capacity. Names and teams for unresolved owners are the remaining owner-resolver work.

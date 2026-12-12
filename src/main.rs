@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
+use diskdelta::stale::{self, StaleOptions, TimeField, DEFAULT_OLDER_THAN_DAYS};
 use diskdelta::synth::{self, GenOptions};
 use diskdelta::{diff, store, human_bytes, human_bytes_signed};
 
@@ -36,6 +37,7 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::Scan(command) => run_scan(command),
         Command::Diff(command) => run_diff(command),
+        Command::Stale(command) => run_stale(command),
         Command::Gen(command) => run_gen(command),
     }
 }
@@ -45,12 +47,19 @@ fn usage() -> &'static str {
   diskdelta scan <path> [--out <snapshot.db>] [--threads N] [--batch N]
                 [--exclude GLOB]... [--cross-mounts]
   diskdelta diff <old.db> <new.db> [--old-id N] [--new-id N] [--top N] [--flat]
+  diskdelta stale <snapshot.db> [--id N] [--older-than AGE] [--time-field FIELD]
+                  [--top N] [--top-dirs N] [--csv]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
   diskdelta help
 
 scan writes a snapshot to --out, or prints one TSV line per entry without it.
 diff compares the newest snapshots in two databases, or the snapshots selected
 with --old-id and --new-id. --top 0 means no limit.
+
+stale reports regular files untouched for --older-than (default 365d), grouped
+by owner and then top-level directory. AGE accepts d, w, m (30 days), and y
+(365 days). --time-field may be atime or mtime; by default the report detects
+whether atime is reliable and falls back to mtime when it is not.
 
 --exclude may be repeated. A pattern without / matches a file name at any
 depth (for example '*.tmp' or 'node_modules'); a pattern with / matches the
@@ -65,6 +74,7 @@ enum Command {
     Help,
     Scan(ScanCommand),
     Diff(DiffCommand),
+    Stale(StaleCommand),
     Gen(GenCommand),
 }
 
@@ -86,6 +96,16 @@ struct DiffCommand {
     flat: bool,
 }
 
+struct StaleCommand {
+    db: PathBuf,
+    id: Option<i64>,
+    older_than_seconds: i64,
+    time_field: Option<TimeField>,
+    top_owners: usize,
+    top_dirs: usize,
+    csv: bool,
+}
+
 struct GenCommand {
     options: GenOptions,
 }
@@ -100,6 +120,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         "help" | "-h" | "--help" => Ok(Command::Help),
         "scan" => parse_scan(&args[1..]),
         "diff" => parse_diff(&args[1..]),
+        "stale" => parse_stale(&args[1..]),
         "gen" | "generate" => parse_gen(&args[1..]),
         // Keep the Stage 0 invocation working: `diskdelta <path>` scans.
         _ => parse_scan(args),
@@ -246,6 +267,85 @@ fn parse_diff(args: &[OsString]) -> Result<Command, String> {
     }))
 }
 
+fn parse_stale(args: &[OsString]) -> Result<Command, String> {
+    let mut db: Option<PathBuf> = None;
+    let mut id: Option<i64> = None;
+    let mut older_than_seconds: i64 = (DEFAULT_OLDER_THAN_DAYS * 86_400) as i64;
+    let mut time_field: Option<TimeField> = None;
+    let mut top_owners: usize = 20;
+    let mut top_dirs: usize = 20;
+    let mut csv = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--id") => {
+                let value = take_value(args, &mut index, "--id")?;
+                id = Some(parse_snapshot_id(value, "--id")?);
+            }
+            Some(value) if value.starts_with("--id=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                id = Some(parse_snapshot_id(OsStr::new(value), "--id")?);
+            }
+            Some("--older-than") => {
+                let value = take_value(args, &mut index, "--older-than")?;
+                older_than_seconds = parse_age_seconds(value, "--older-than")?;
+            }
+            Some(value) if value.starts_with("--older-than=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                older_than_seconds = parse_age_seconds(OsStr::new(value), "--older-than")?;
+            }
+            Some("--time-field") => {
+                let value = take_value(args, &mut index, "--time-field")?;
+                time_field = Some(parse_time_field(value, "--time-field")?);
+            }
+            Some(value) if value.starts_with("--time-field=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                time_field = Some(parse_time_field(OsStr::new(value), "--time-field")?);
+            }
+            Some("--top") => {
+                let value = take_value(args, &mut index, "--top")?;
+                top_owners = parse_usize(value, "--top")?;
+            }
+            Some(value) if value.starts_with("--top=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                top_owners = parse_usize(OsStr::new(value), "--top")?;
+            }
+            Some("--top-dirs") => {
+                let value = take_value(args, &mut index, "--top-dirs")?;
+                top_dirs = parse_usize(value, "--top-dirs")?;
+            }
+            Some(value) if value.starts_with("--top-dirs=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                top_dirs = parse_usize(OsStr::new(value), "--top-dirs")?;
+            }
+            Some("--csv") => csv = true,
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => set_once(&mut db, PathBuf::from(arg), "snapshot database")?,
+        }
+
+        index += 1;
+    }
+
+    let db = db.ok_or_else(|| "error: stale requires a snapshot database".to_string())?;
+
+    Ok(Command::Stale(StaleCommand {
+        db,
+        id,
+        older_than_seconds,
+        time_field,
+        top_owners,
+        top_dirs,
+        csv,
+    }))
+}
+
 fn parse_gen(args: &[OsString]) -> Result<Command, String> {
     let mut root: Option<PathBuf> = None;
     let mut files: Option<u64> = None;
@@ -371,6 +471,56 @@ fn parse_snapshot_id(value: &OsStr, flag: &str) -> Result<i64, String> {
         return Err(format!("error: {flag} must be greater than zero"));
     }
     i64::try_from(parsed).map_err(|_| format!("error: {flag} is too large"))
+}
+
+fn parse_time_field(value: &OsStr, flag: &str) -> Result<TimeField, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires atime or mtime"))?;
+    TimeField::parse(text)
+        .ok_or_else(|| format!("error: {flag} must be atime or mtime (got '{text}')"))
+}
+
+/// Parse an age such as `365`, `90d`, `12w`, `18m`, or `2y`. Months are 30
+/// days and years are 365 days, matching the roadmap's example semantics.
+fn parse_age_seconds(value: &OsStr, flag: &str) -> Result<i64, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires an age"))?
+        .trim()
+        .to_ascii_lowercase();
+    if text.is_empty() {
+        return Err(format!("error: {flag} requires an age"));
+    }
+
+    let split = text
+        .find(|ch: char| ch.is_ascii_alphabetic())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+
+    let multiplier: u64 = match unit {
+        "" | "d" | "day" | "days" => 86_400,
+        "w" | "wk" | "week" | "weeks" => 604_800,
+        "m" | "mo" | "month" | "months" => 2_592_000,
+        "y" | "yr" | "year" | "years" => 31_536_000,
+        other => {
+            return Err(format!(
+                "error: {flag} has unknown unit '{other}' (use d, w, m, or y)"
+            ));
+        }
+    };
+
+    let number: u64 = number
+        .parse()
+        .map_err(|_| format!("error: {flag} requires a non-negative integer"))?;
+    if number == 0 {
+        return Err(format!("error: {flag} must be greater than zero"));
+    }
+
+    let seconds = number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("error: {flag} is too large"))?;
+    i64::try_from(seconds).map_err(|_| format!("error: {flag} is too large"))
 }
 
 fn parse_glob(value: &OsStr, flag: &str) -> Result<String, String> {
@@ -512,6 +662,42 @@ fn run_diff(command: DiffCommand) -> Result<(), String> {
     Ok(())
 }
 
+fn run_stale(command: StaleCommand) -> Result<(), String> {
+    let connection = store::open_read(&command.db)
+        .map_err(|err| format!("{}: {err}", command.db.display()))?;
+    let meta = store::read_snapshot(&connection, command.id).map_err(|e| e.to_string())?;
+    let options = StaleOptions {
+        threshold_seconds: command.older_than_seconds,
+        time_field: command.time_field,
+    };
+    let report = stale::compute(&connection, &meta, &options).map_err(|e| e.to_string())?;
+
+    if command.csv {
+        eprintln!(
+            "snapshot #{}  root={}  scanned_at={}",
+            report.snapshot_id, report.root, report.scanned_at
+        );
+        eprintln!(
+            "threshold={}s  time_field={}  atime={:?}",
+            report.threshold_seconds, report.time_field.as_str(), report.atime.reliability
+        );
+        if !matches!(
+            report.atime.reliability,
+            stale::AtimeReliability::Reliable | stale::AtimeReliability::NoFiles
+        ) {
+            eprintln!("warning: {}", report.atime.reason);
+        }
+        print!("{}", stale::render_csv(&report));
+        return Ok(());
+    }
+
+    print!(
+        "{}",
+        stale::render_terminal(&report, command.top_owners, command.top_dirs)
+    );
+    Ok(())
+}
+
 fn run_gen(command: GenCommand) -> Result<(), String> {
     let stats = synth::generate(&command.options).map_err(|err| err.to_string())?;
     println!(
@@ -648,5 +834,60 @@ mod tests {
     fn counts_accept_suffixes() {
         assert_eq!(parse_count(OsStr::new("10M"), "--files").unwrap(), 10_000_000);
         assert_eq!(parse_count(OsStr::new("2k"), "--files").unwrap(), 2_000);
+    }
+
+    #[test]
+    fn stale_parses_defaults_and_options() {
+        let command = parse_command(&os(&[
+            "stale",
+            "snap.db",
+            "--older-than",
+            "90d",
+            "--time-field",
+            "mtime",
+            "--top=0",
+            "--top-dirs",
+            "5",
+            "--csv",
+        ]))
+        .unwrap();
+        match command {
+            Command::Stale(stale) => {
+                assert_eq!(stale.db, PathBuf::from("snap.db"));
+                assert_eq!(stale.older_than_seconds, 90 * 86_400);
+                assert_eq!(stale.time_field, Some(TimeField::Mtime));
+                assert_eq!(stale.top_owners, 0);
+                assert_eq!(stale.top_dirs, 5);
+                assert!(stale.csv);
+            }
+            _ => panic!("expected stale"),
+        }
+
+        let command = parse_command(&os(&["stale", "snap.db"])).unwrap();
+        match command {
+            Command::Stale(stale) => {
+                assert_eq!(stale.older_than_seconds, 365 * 86_400);
+                assert_eq!(stale.time_field, None);
+                assert_eq!(stale.top_owners, 20);
+                assert_eq!(stale.top_dirs, 20);
+                assert!(!stale.csv);
+            }
+            _ => panic!("expected stale"),
+        }
+    }
+
+    #[test]
+    fn stale_requires_one_database() {
+        assert!(parse_command(&os(&["stale"])).is_err());
+        assert!(parse_command(&os(&["stale", "a.db", "b.db"])).is_err());
+    }
+
+    #[test]
+    fn age_parser_accepts_units_and_rejects_bad_input() {
+        assert_eq!(parse_age_seconds(OsStr::new("365"), "--older-than").unwrap(), 365 * 86_400);
+        assert_eq!(parse_age_seconds(OsStr::new("2w"), "--older-than").unwrap(), 14 * 86_400);
+        assert_eq!(parse_age_seconds(OsStr::new("1y"), "--older-than").unwrap(), 365 * 86_400);
+        assert!(parse_age_seconds(OsStr::new("0d"), "--older-than").is_err());
+        assert!(parse_age_seconds(OsStr::new("3q"), "--older-than").is_err());
     }
 }
