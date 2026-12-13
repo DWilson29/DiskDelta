@@ -108,7 +108,11 @@ pub struct StaleDir {
 #[derive(Debug, Clone)]
 pub struct StaleOwner {
     pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub sid: Option<String>,
     pub name: Option<String>,
+    pub group: Option<String>,
+    pub team: Option<String>,
     pub files: u64,
     pub apparent_bytes: u64,
     pub allocated_bytes: u64,
@@ -120,11 +124,23 @@ impl StaleOwner {
         self.name.is_some()
     }
 
+    /// Stable account label without the team prefix.
+    pub fn account_label(&self) -> String {
+        match (&self.name, &self.sid, self.uid, self.gid) {
+            (Some(name), _, _, _) => name.clone(),
+            (None, Some(sid), _, _) => format!("sid:{sid}"),
+            (None, None, Some(uid), _) => format!("uid:{uid}"),
+            (None, None, None, Some(gid)) => format!("gid:{gid}"),
+            (None, None, None, None) => "unknown".to_string(),
+        }
+    }
+
+    /// Display label, prefixed with the team when the owner resolver matched
+    /// one.
     pub fn label(&self) -> String {
-        match (&self.name, self.uid) {
-            (Some(name), _) => name.clone(),
-            (None, Some(uid)) => format!("uid:{uid}"),
-            (None, None) => "unknown".to_string(),
+        match &self.team {
+            Some(team) => format!("{team}: {}", self.account_label()),
+            None => self.account_label(),
         }
     }
 }
@@ -166,11 +182,24 @@ impl StaleReport {
     }
 }
 
-/// Build a stale report for one snapshot.
+/// Build a stale report for one snapshot with the default owner resolver.
 pub fn compute(
     conn: &Connection,
     meta: &SnapshotMeta,
     options: &StaleOptions,
+) -> Result<StaleReport> {
+    let mut cache = OwnerCache::new();
+    compute_with_cache(conn, meta, options, &mut cache)
+}
+
+/// Build a stale report using a caller-supplied owner resolver. This is how the
+/// CLI applies a team map and optional LDAP lookup without changing the common
+/// `compute` entry point used by tests and library callers.
+pub fn compute_with_cache(
+    conn: &Connection,
+    meta: &SnapshotMeta,
+    options: &StaleOptions,
+    cache: &mut OwnerCache,
 ) -> Result<StaleReport> {
     if options.threshold_seconds <= 0 {
         return Err("stale threshold must be greater than zero".into());
@@ -190,33 +219,42 @@ pub fn compute(
     };
 
     let cutoff = meta.scanned_at.saturating_sub(options.threshold_seconds);
+    // Databases written before format version 5 have no SID column. They are
+    // readable without migration, so select a literal NULL in its place.
+    let sid_column = if crate::store::has_entry_column(conn, "sid")? {
+        "sid"
+    } else {
+        "NULL"
+    };
     let sql = match time_field {
         // An entry with no atime falls back to mtime. An entry with neither is
         // counted as unknown above and never reaches this query.
-        TimeField::Atime => {
-            "SELECT path, size, allocated, uid, mtime, atime
+        TimeField::Atime => format!(
+            "SELECT path, size, allocated, uid, gid, {sid_column}, mtime, atime
                FROM entry
               WHERE snapshot_id = ?1 AND kind = ?2
                 AND ((atime IS NOT NULL AND atime <= ?3)
                      OR (atime IS NULL AND mtime IS NOT NULL AND mtime <= ?3))"
-        }
-        TimeField::Mtime => {
-            "SELECT path, size, allocated, uid, mtime, atime
+        ),
+        TimeField::Mtime => format!(
+            "SELECT path, size, allocated, uid, gid, {sid_column}, mtime, atime
                FROM entry
               WHERE snapshot_id = ?1 AND kind = ?2
                 AND mtime IS NOT NULL AND mtime <= ?3"
-        }
+        ),
     };
 
     let allocated_available = meta.total_allocated_bytes > 0 || counts.allocated_files > 0;
-    let mut cache = OwnerCache::new();
-    let mut owners: HashMap<Option<u32>, OwnerAgg> = HashMap::new();
+    let mut unix_owners: HashMap<(Option<u32>, Option<u32>), OwnerAgg> = HashMap::new();
+    // SIDs are a separate key space from Unix identities. Keeping them in their
+    // own map avoids cloning the SID string for every row on a Windows scan.
+    let mut sid_owners: HashMap<String, OwnerAgg> = HashMap::new();
     let mut files = 0u64;
     let mut apparent_bytes = 0u64;
     let mut allocated_bytes = 0u64;
     let mut time_fallback_entries = 0u64;
 
-    let mut statement = conn.prepare(sql)?;
+    let mut statement = conn.prepare(&sql)?;
     let mut rows = statement.query(params![meta.id, KIND_FILE, cutoff])?;
 
     while let Some(row) = rows.next()? {
@@ -226,8 +264,12 @@ pub fn compute(
         let uid = row
             .get::<_, Option<i64>>(3)?
             .and_then(|value| u32::try_from(value).ok());
-        let mtime: Option<i64> = row.get(4)?;
-        let atime: Option<i64> = row.get(5)?;
+        let gid = row
+            .get::<_, Option<i64>>(4)?
+            .and_then(|value| u32::try_from(value).ok());
+        let sid: Option<String> = row.get(5)?;
+        let mtime: Option<i64> = row.get(6)?;
+        let atime: Option<i64> = row.get(7)?;
 
         let timestamp = match time_field {
             TimeField::Atime => match atime {
@@ -253,14 +295,40 @@ pub fn compute(
             continue;
         }
 
-        let owner = cache.resolve(uid).clone();
-        let aggregate = owners.entry(uid).or_insert_with(|| OwnerAgg {
-            owner,
-            files: 0,
-            apparent_bytes: 0,
-            allocated_bytes: 0,
-            dirs: HashMap::new(),
-        });
+        // Resolve each distinct owner once, then update the aggregate. Cloning
+        // the resolved owner happens only when a new group is created, not once
+        // per file. A SID is the identity of record on Windows; Unix UID/GID is
+        // used everywhere else.
+        let aggregate = if let Some(sid) = &sid {
+            if sid_owners.contains_key(sid) {
+                sid_owners.get_mut(sid).expect("SID group was just checked")
+            } else {
+                let owner = cache.resolve_sid(sid).clone();
+                sid_owners
+                    .entry(sid.clone())
+                    .or_insert_with(|| OwnerAgg {
+                        owner,
+                        files: 0,
+                        apparent_bytes: 0,
+                        allocated_bytes: 0,
+                        dirs: HashMap::new(),
+                    })
+            }
+        } else {
+            match unix_owners.entry((uid, gid)) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let owner = cache.resolve_unix(uid, gid).clone();
+                    entry.insert(OwnerAgg {
+                        owner,
+                        files: 0,
+                        apparent_bytes: 0,
+                        allocated_bytes: 0,
+                        dirs: HashMap::new(),
+                    })
+                }
+            }
+        };
 
         aggregate.files += 1;
         aggregate.apparent_bytes = aggregate.apparent_bytes.saturating_add(size);
@@ -284,8 +352,9 @@ pub fn compute(
         allocated_bytes = allocated_bytes.saturating_add(allocated);
     }
 
-    let mut owner_list: Vec<StaleOwner> = owners
+    let mut owner_list: Vec<StaleOwner> = unix_owners
         .into_values()
+        .chain(sid_owners.into_values())
         .map(|aggregate| {
             let mut dirs: Vec<StaleDir> = aggregate.dirs.into_values().collect();
             dirs.sort_by(|a, b| {
@@ -296,7 +365,11 @@ pub fn compute(
             });
             StaleOwner {
                 uid: aggregate.owner.uid,
+                gid: aggregate.owner.gid,
+                sid: aggregate.owner.sid,
                 name: aggregate.owner.name,
+                group: aggregate.owner.group,
+                team: aggregate.owner.team,
                 files: aggregate.files,
                 apparent_bytes: aggregate.apparent_bytes,
                 allocated_bytes: aggregate.allocated_bytes,
@@ -677,11 +750,41 @@ pub fn render_terminal(report: &StaleReport, top_owners: usize, top_dirs: usize)
         return out;
     }
 
+    if report.owners.iter().any(|owner| owner.team.is_some()) {
+        let mut teams: HashMap<String, (u64, u64)> = HashMap::new();
+        for owner in &report.owners {
+            let entry = teams
+                .entry(owner.team.clone().unwrap_or_else(|| "unassigned".to_string()))
+                .or_insert((0, 0));
+            entry.0 = entry
+                .0
+                .saturating_add(reclaimable_owner(owner, report.allocated_available));
+            entry.1 = entry.1.saturating_add(owner.files);
+        }
+
+        let mut teams: Vec<(String, u64, u64)> = teams
+            .into_iter()
+            .map(|(team, (bytes, files))| (team, bytes, files))
+            .collect();
+        teams.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let _ = writeln!(out, "\nteams:");
+        for (team, bytes, files) in teams {
+            let _ = writeln!(
+                out,
+                "  {:<24}  {:>10}  {}",
+                team,
+                human_bytes(bytes),
+                files_label(files)
+            );
+        }
+    }
+
     let owner_limit = limit(top_owners, report.owners.len());
     for owner in report.owners.iter().take(owner_limit) {
         let label = if owner.is_resolved() {
             owner.label()
-        } else if owner.uid.is_some() {
+        } else if owner.uid.is_some() || owner.sid.is_some() {
             format!("{} [unresolved]", owner.label())
         } else {
             "unknown owner".to_string()
@@ -746,21 +849,25 @@ fn files_label(files: u64) -> String {
 /// Render one CSV row per `(owner, top-level directory)` group. Metadata and
 /// atime warnings go to stderr in the CLI so stdout stays machine-readable.
 pub fn render_csv(report: &StaleReport) -> String {
-    let mut out = String::from("owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes\n");
+    let mut out = String::from(
+        "owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes,team\n",
+    );
 
     for owner in &report.owners {
         let uid = owner.uid.map(|uid| uid.to_string()).unwrap_or_default();
+        let team = owner.team.as_deref().unwrap_or("");
         for dir in &owner.dirs {
             let _ = writeln!(
                 out,
-                "{},{},{},{},{},{},{}",
-                csv_field(&owner.label()),
+                "{},{},{},{},{},{},{},{}",
+                csv_field(&owner.account_label()),
                 uid,
                 if owner.is_resolved() { 1 } else { 0 },
                 csv_field(&dir.path),
                 dir.files,
                 dir.apparent_bytes,
                 dir.allocated_bytes,
+                csv_field(team),
             );
         }
     }
@@ -1079,7 +1186,7 @@ mod tests {
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(
             lines[0],
-            "owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes"
+            "owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes,team"
         );
         assert!(lines[1].contains("data,1,1000,500"), "{csv}");
 
@@ -1091,6 +1198,61 @@ mod tests {
         );
         assert!(terminal.contains("reclaimable: 500 B allocated"), "{terminal}");
         assert!(terminal.contains("data"), "{terminal}");
+    }
+
+    #[test]
+    fn reads_version_4_snapshots_without_a_sid_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id              INTEGER PRIMARY KEY,
+                 root            TEXT NOT NULL,
+                 scanned_at      INTEGER NOT NULL,
+                 host            TEXT,
+                 tool_version    TEXT NOT NULL,
+                 duration_ms     INTEGER NOT NULL,
+                 entry_count     INTEGER NOT NULL,
+                 total_bytes     INTEGER NOT NULL,
+                 total_allocated INTEGER NOT NULL DEFAULT 0,
+                 error_count     INTEGER NOT NULL,
+                 scan_options    TEXT
+             );
+             CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 allocated   INTEGER NOT NULL DEFAULT 0,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER
+             );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, total_allocated, error_count)
+             VALUES (1, '/data', 1600000000, NULL, 'test', 0, 1, 100, 100, 0);
+             INSERT INTO entry
+                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid)
+             VALUES (1, 'old.bin', 0, 100, 100, 1500000000, 1500000000, 1000, 1000);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+
+        let meta = store::read_snapshot(&conn, None).unwrap();
+        let report = compute(
+            &conn,
+            &meta,
+            &StaleOptions {
+                threshold_seconds: YEAR,
+                time_field: Some(TimeField::Mtime),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.files, 1);
+        assert_eq!(report.apparent_bytes, 100);
+        assert_eq!(report.owners[0].sid, None);
     }
 
     #[test]

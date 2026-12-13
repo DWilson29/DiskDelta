@@ -16,13 +16,14 @@ use crate::{parent_dir, Result, KIND_DIR, KIND_FILE};
 /// Bump this when the on-disk schema changes in a way old snapshots cannot read.
 ///
 /// Version 4 adds per-directory rollups (`directory_rollup`) and richer
-/// snapshot metadata (`total_allocated`, `scan_options`). Versions 2 and 3 are
-/// migrated in place when a database is opened for writing, and remain readable
-/// (with a slower entry-aggregating diff) when opened read-only.
-pub const SCHEMA_VERSION: i64 = 4;
+/// snapshot metadata (`total_allocated`, `scan_options`). Version 5 adds the
+/// Windows owner SID (`entry.sid`). Older versions are migrated in place when a
+/// database is opened for writing, and remain readable when opened read-only;
+/// the stale report detects a missing `sid` column instead of assuming it.
+pub const SCHEMA_VERSION: i64 = 5;
 
 pub const ENTRY_COLUMNS: &str =
-    "snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid";
+    "snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid";
 
 pub struct NewSnapshot<'a> {
     pub root: &'a str,
@@ -103,6 +104,13 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    // Version 5 adds the Windows owner SID. It is nullable, so backfilling is
+    // unnecessary; the stale report treats a missing value as "no SID" when it
+    // reads an older read-only snapshot.
+    if (2..=4).contains(&version) && !has_column(conn, "entry", "sid")? {
+        conn.execute_batch("ALTER TABLE entry ADD COLUMN sid TEXT;")?;
+    }
+
     // Versions 2 and 3 predate the richer snapshot metadata. The per-directory
     // rollups are deliberately not backfilled: old snapshots keep working via
     // the entry-aggregating fallback in `load_dir_sizes`, and new scans get the
@@ -145,7 +153,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
              mtime       INTEGER,
              atime       INTEGER,
              uid         INTEGER,
-             gid         INTEGER
+             gid         INTEGER,
+             sid         TEXT
          );
          CREATE INDEX IF NOT EXISTS entry_snapshot_path
              ON entry(snapshot_id, path);
@@ -177,6 +186,12 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether an entry table column exists. Read-only snapshot databases are never
+/// migrated, so report code uses this to stay compatible with older formats.
+pub fn has_entry_column(conn: &Connection, column: &str) -> Result<bool> {
+    has_column(conn, "entry", column)
 }
 
 fn database_path(conn: &Connection) -> String {
@@ -867,6 +882,47 @@ mod tests {
         let meta = read_snapshot(&conn, Some(1)).unwrap();
         assert_eq!(meta.total_allocated_bytes, 0);
         assert_eq!(meta.scan_options, None);
+    }
+
+    #[test]
+    fn migrates_version_4_and_adds_the_sid_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id              INTEGER PRIMARY KEY,
+                 root            TEXT NOT NULL,
+                 scanned_at      INTEGER NOT NULL,
+                 host            TEXT,
+                 tool_version    TEXT NOT NULL,
+                 duration_ms     INTEGER NOT NULL,
+                 entry_count     INTEGER NOT NULL,
+                 total_bytes     INTEGER NOT NULL,
+                 total_allocated INTEGER NOT NULL DEFAULT 0,
+                 error_count     INTEGER NOT NULL,
+                 scan_options    TEXT
+             );
+             CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 allocated   INTEGER NOT NULL DEFAULT 0,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER
+             );
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+
+        ensure_schema(&conn).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(has_entry_column(&conn, "sid").unwrap());
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //!
 //! Timestamps are set explicitly so the fixtures have a known answer. The
 //! tests cover owner/top-level-directory grouping, the age threshold, atime
-//! handling, and both terminal and CSV CLI output.
+//! handling, team mapping through the owner resolver, and both terminal and
+//! CSV CLI output.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -233,9 +234,80 @@ fn threshold_and_cli_output_are_consistent() {
     let mut lines = stdout.lines();
     assert_eq!(
         lines.next(),
-        Some("owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes")
+        Some("owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes,team")
     );
     let row = lines.next().expect("one owner/directory row");
     assert!(row.contains(",data,1,4096,"), "{stdout}");
     assert_eq!(lines.next(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn team_map_labels_reports_and_adds_a_csv_column() {
+    let now = diskdelta::unix_now();
+    let ten_days = now - 10 * 86_400;
+    let euid = unsafe { libc::geteuid() };
+
+    let temp = TempDir::new("teams");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("finance")).unwrap();
+    fs::write(root.join("finance/old.bin"), vec![0u8; 4_096]).unwrap();
+    set_times(&root.join("finance/old.bin"), ten_days, ten_days);
+
+    let db = temp.path().join("snap.db");
+    scanner::scan(&options(&root, &db)).unwrap();
+
+    let team_map = temp.path().join("teams.conf");
+    fs::write(
+        &team_map,
+        format!("# owner resolver fixture\nuid:{euid} = Finance\n"),
+    )
+    .unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_diskdelta");
+    let output = Command::new(binary)
+        .arg("stale")
+        .arg(&db)
+        .arg("--time-field")
+        .arg("mtime")
+        .arg("--older-than")
+        .arg("7d")
+        .arg("--team-map")
+        .arg(&team_map)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Finance: "), "{stdout}");
+    assert!(stdout.contains("teams:"), "{stdout}");
+
+    let output = Command::new(binary)
+        .arg("stale")
+        .arg(&db)
+        .arg("--time-field")
+        .arg("mtime")
+        .arg("--older-than")
+        .arg("7d")
+        .arg("--team-map")
+        .arg(&team_map)
+        .arg("--csv")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next(),
+        Some("owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes,team")
+    );
+    let row = lines.next().expect("one owner/directory row");
+    assert!(row.ends_with(",Finance"), "{stdout}");
 }

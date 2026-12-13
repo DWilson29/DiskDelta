@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use diskdelta::owners::{LdapConfig, OwnerCache, TeamMap};
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
 use diskdelta::stale::{self, StaleOptions, TimeField, DEFAULT_OLDER_THAN_DAYS};
 use diskdelta::synth::{self, GenOptions};
@@ -49,6 +50,7 @@ fn usage() -> &'static str {
   diskdelta diff <old.db> <new.db> [--old-id N] [--new-id N] [--top N] [--flat]
   diskdelta stale <snapshot.db> [--id N] [--older-than AGE] [--time-field FIELD]
                   [--top N] [--top-dirs N] [--csv]
+                  [--team-map FILE] [--ldap-uri URI --ldap-base DN]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
   diskdelta help
 
@@ -60,6 +62,10 @@ stale reports regular files untouched for --older-than (default 365d), grouped
 by owner and then top-level directory. AGE accepts d, w, m (30 days), and y
 (365 days). --time-field may be atime or mtime; by default the report detects
 whether atime is reliable and falls back to mtime when it is not.
+
+--team-map reads a plain-text map from account or group names to teams, for
+example 'alice = Finance' or 'uid:1003 = Finance'. --ldap-uri and --ldap-base
+opt in to an ldapsearch fallback when the system user database has no entry.
 
 --exclude may be repeated. A pattern without / matches a file name at any
 depth (for example '*.tmp' or 'node_modules'); a pattern with / matches the
@@ -104,6 +110,9 @@ struct StaleCommand {
     top_owners: usize,
     top_dirs: usize,
     csv: bool,
+    team_map: Option<PathBuf>,
+    ldap_uri: Option<String>,
+    ldap_base: Option<String>,
 }
 
 struct GenCommand {
@@ -275,6 +284,9 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
     let mut top_owners: usize = 20;
     let mut top_dirs: usize = 20;
     let mut csv = false;
+    let mut team_map: Option<PathBuf> = None;
+    let mut ldap_uri: Option<String> = None;
+    let mut ldap_base: Option<String> = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -324,6 +336,49 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
                 top_dirs = parse_usize(OsStr::new(value), "--top-dirs")?;
             }
             Some("--csv") => csv = true,
+            Some("--team-map") => {
+                let value = take_value(args, &mut index, "--team-map")?;
+                set_once(&mut team_map, PathBuf::from(value), "team map")?;
+            }
+            Some(value) if value.starts_with("--team-map=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --team-map requires a path".to_string());
+                }
+                set_once(&mut team_map, PathBuf::from(path), "team map")?;
+            }
+            Some("--ldap-uri") => {
+                let value = take_value(args, &mut index, "--ldap-uri")?;
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(value, "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-uri=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(OsStr::new(text), "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some("--ldap-base") => {
+                let value = take_value(args, &mut index, "--ldap-base")?;
+                set_once(
+                    &mut ldap_base,
+                    parse_text(value, "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-base=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_base,
+                    parse_text(OsStr::new(text), "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
             Some(value) if value.starts_with('-') && value != "-" => {
                 return Err(format!("error: unknown option {value}"));
             }
@@ -334,6 +389,11 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
     }
 
     let db = db.ok_or_else(|| "error: stale requires a snapshot database".to_string())?;
+    if ldap_uri.is_some() != ldap_base.is_some() {
+        return Err(
+            "error: --ldap-uri and --ldap-base must be given together".to_string(),
+        );
+    }
 
     Ok(Command::Stale(StaleCommand {
         db,
@@ -343,6 +403,9 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
         top_owners,
         top_dirs,
         csv,
+        team_map,
+        ldap_uri,
+        ldap_base,
     }))
 }
 
@@ -523,6 +586,17 @@ fn parse_age_seconds(value: &OsStr, flag: &str) -> Result<i64, String> {
     i64::try_from(seconds).map_err(|_| format!("error: {flag} is too large"))
 }
 
+fn parse_text(value: &OsStr, flag: &str) -> Result<String, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires valid UTF-8"))?
+        .trim();
+    if text.is_empty() {
+        return Err(format!("error: {flag} requires a value"));
+    }
+    Ok(text.to_string())
+}
+
 fn parse_glob(value: &OsStr, flag: &str) -> Result<String, String> {
     let text = value
         .to_str()
@@ -670,7 +744,18 @@ fn run_stale(command: StaleCommand) -> Result<(), String> {
         threshold_seconds: command.older_than_seconds,
         time_field: command.time_field,
     };
-    let report = stale::compute(&connection, &meta, &options).map_err(|e| e.to_string())?;
+
+    let mut owners = OwnerCache::new();
+    if let Some(path) = &command.team_map {
+        let team_map = TeamMap::load(path).map_err(|e| e.to_string())?;
+        owners.set_team_map(team_map);
+    }
+    if let (Some(uri), Some(base)) = (&command.ldap_uri, &command.ldap_base) {
+        owners.set_ldap(LdapConfig::new(uri.clone(), base.clone()));
+    }
+
+    let report = stale::compute_with_cache(&connection, &meta, &options, &mut owners)
+        .map_err(|e| e.to_string())?;
 
     if command.csv {
         eprintln!(
@@ -849,6 +934,11 @@ mod tests {
             "--top-dirs",
             "5",
             "--csv",
+            "--team-map",
+            "teams.conf",
+            "--ldap-uri=ldap://directory.example",
+            "--ldap-base",
+            "dc=example,dc=com",
         ]))
         .unwrap();
         match command {
@@ -859,6 +949,12 @@ mod tests {
                 assert_eq!(stale.top_owners, 0);
                 assert_eq!(stale.top_dirs, 5);
                 assert!(stale.csv);
+                assert_eq!(stale.team_map, Some(PathBuf::from("teams.conf")));
+                assert_eq!(
+                    stale.ldap_uri.as_deref(),
+                    Some("ldap://directory.example")
+                );
+                assert_eq!(stale.ldap_base.as_deref(), Some("dc=example,dc=com"));
             }
             _ => panic!("expected stale"),
         }
@@ -871,9 +967,30 @@ mod tests {
                 assert_eq!(stale.top_owners, 20);
                 assert_eq!(stale.top_dirs, 20);
                 assert!(!stale.csv);
+                assert_eq!(stale.team_map, None);
+                assert_eq!(stale.ldap_uri, None);
+                assert_eq!(stale.ldap_base, None);
             }
             _ => panic!("expected stale"),
         }
+    }
+
+    #[test]
+    fn stale_requires_ldap_uri_and_base_together() {
+        assert!(parse_command(&os(&[
+            "stale",
+            "snap.db",
+            "--ldap-uri",
+            "ldap://directory.example"
+        ]))
+        .is_err());
+        assert!(parse_command(&os(&[
+            "stale",
+            "snap.db",
+            "--ldap-base",
+            "dc=example,dc=com"
+        ]))
+        .is_err());
     }
 
     #[test]

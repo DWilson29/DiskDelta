@@ -10,10 +10,12 @@ Snapshots store per-directory rollups and scan metadata, and diffs use those rol
 growth and detected directory moves. The Stage 1 `scan`, `diff`, and `gen` commands are all
 still here.
 
-The **Stage 3 stale-report** slice is also implemented: a configurable age threshold,
-grouping by owner and then top-level directory, reclaimable-capacity estimates, atime
-reliability detection with an mtime fallback, and terminal plus CSV output. The rest of Stage 3
-(LDAP and Windows SID owner resolution, team mapping, and the HTML reporter) remains open.
+The **Stage 3 stale-report and owner-resolver** slices are also implemented: a configurable age
+threshold, grouping by owner and then top-level directory, reclaimable-capacity estimates, atime
+reliability detection with an mtime fallback, terminal plus CSV output, and an owner resolver with
+cached Unix UID/GID lookup, optional LDAP fallback, Windows SID capture and lookup, and a
+team-map config file.
+The HTML reporter and the 10M-tree validation remain open.
 
 ## Build
 
@@ -176,10 +178,14 @@ atime: unreliable (/data is mounted relatime, so atime is updated only in limite
   using mtime for staleness; this report does not silently trust atime
 reclaimable: 3.2 TB allocated (3.6 TB apparent) across 482,193 files
 
-Finance (uid 1003)  2.1 TB  301,004 files
+teams:
+  Finance                      2.1 TB  301,004 files
+  unassigned                   1.1 TB  181,189 files
+
+Finance: alice (uid 1003)  2.1 TB  301,004 files
   projects             1.5 TB  210,000 files
   archive            620.0 GB   91,004 files
-uid:4042 [unresolved]  1.1 TB  181,189 files
+Finance: uid:4042 [unresolved]  1.1 TB  181,189 files
   exports              1.1 TB  181,189 files
 ```
 
@@ -193,11 +199,14 @@ Options:
 | `--top <n>` | Number of owner groups to show (default 20, `0` = unlimited) |
 | `--top-dirs <n>` | Top-level directories per owner (default 20, `0` = unlimited) |
 | `--csv` | Emit one row per owner/directory group instead of the terminal summary |
+| `--team-map <file>` | Map account names, UIDs, GIDs, or SIDs to teams or departments |
+| `--ldap-uri <uri>` | LDAP server for the optional `ldapsearch` fallback (requires `--ldap-base`) |
+| `--ldap-base <dn>` | LDAP search base for the optional `ldapsearch` fallback (requires `--ldap-uri`) |
 
 CSV columns:
 
 ```csv
-owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes
+owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes,team
 ```
 
 Snapshot metadata and atime warnings go to stderr in CSV mode, so stdout stays machine-readable.
@@ -215,9 +224,29 @@ is forced, it falls back to mtime when atime looks unreliable and prints the rea
 The roadmap calls this out because silently labeling live data as stale would damage trust in the
 tool.
 
-Owners are resolved once per distinct UID from the system user database. A UID with no account
-entry is shown as `uid:<n> [unresolved]`, keeping orphaned data visible as its own cleanup
-target. Team mapping, LDAP, and Windows SID resolution are the remaining owner-resolver work.
+Owners are resolved once per distinct identity and cached. On Unix, UIDs and GIDs resolve through
+the system user and group databases; when an account is missing, `--ldap-uri`/`--ldap-base` can
+opt in to an `ldapsearch` fallback (set `DISKDELTA_LDAPSEARCH` to use a specific client binary).
+Windows SIDs use the OS account lookup on Windows. An identity with no account entry is shown as
+`uid:<n> [unresolved]` or `sid:<sid> [unresolved]`, keeping orphaned data visible as its own
+cleanup target.
+
+Team mapping is a plain-text file. One assignment per line, with `#` comments; keys may be bare
+account names or typed:
+
+```text
+# A bare key matches a user or group account name.
+alice = Finance
+uid:1003 = Finance
+gid:20 = Engineering
+sid:S-1-5-21-1-2-3-1004 = Sales
+group:research = Research
+* = Unassigned
+```
+
+Team keys are applied most-specific first: SID, UID, GID, account name, group name, then the
+default. The terminal report adds a team summary and prefixes each owner line with its team;
+CSV emits the team in its own column.
 
 ### `gen`
 
@@ -279,7 +308,7 @@ Each `scan --out` appends one row to `snapshot`, one row per filesystem entry to
 one row per directory to `directory_rollup`. A snapshot is written in one transaction, so an
 interrupted scan leaves no partial snapshot. The database uses WAL mode and is checkpointed after
 the scan so the reported size covers the complete snapshot. `PRAGMA user_version` is the format
-version (currently `4`).
+version (currently `5`).
 
 The rollups are the fast path for `diff`. Each directory stores bytes and regular-file counts
 directly inside it (`own_*`) and cumulatively for its subtree (`total_*`). `own_file_bytes`
@@ -310,7 +339,8 @@ CREATE TABLE entry (
     mtime       INTEGER,            -- unix seconds
     atime       INTEGER,            -- unix seconds
     uid         INTEGER,            -- unix only
-    gid         INTEGER             -- unix only
+    gid         INTEGER,            -- unix only
+    sid         TEXT                -- Windows owner SID
 );
 
 CREATE INDEX entry_snapshot_path ON entry(snapshot_id, path);
@@ -327,10 +357,12 @@ CREATE TABLE directory_rollup (
 ) WITHOUT ROWID;
 ```
 
-Versions 2 and 3 are migrated in place when a database is opened for writing: version 2 gains the
-`entry.allocated` column, and both gain `total_allocated`, `scan_options`, and the rollup table.
-Snapshots that predate version 4 have no rollup rows, so `diff` falls back to aggregating entries
-for them. Re-scan a tree to get the fast path; nothing needs to be deleted first.
+Old versions are migrated in place when a database is opened for writing: version 2 gains the
+`entry.allocated` column, versions 2 and 3 gain `total_allocated`, `scan_options`, and the rollup
+table, and versions 2 through 4 gain `entry.sid`. Snapshots that predate version 4 have no rollup
+rows, so `diff` falls back to aggregating entries for them. Re-scan a tree to get the fast path;
+nothing needs to be deleted first. Read-only version-4 snapshots remain reportable: `stale` detects
+the missing SID column and treats it as NULL.
 
 Useful queries:
 
@@ -374,10 +406,11 @@ Coverage includes:
 - top-selection and tree rendering;
 - CSV escaping;
 - snapshot metadata including serialized scan options;
-- schema migration from format versions 2 and 3 to 4, with old snapshots still diffable;
+- schema migration from format versions 2, 3, and 4 to 5, with old snapshots still diffable and
+  reportable;
 - synthetic generation;
 - end-to-end scan + diff with the database inside the scanned tree;
-- mtime, atime, and UID/GID recorded per entry;
+- mtime, atime, UID/GID, and Windows owner SIDs recorded per entry;
 - symlinks recorded without following, including self/parent cycles;
 - diffing snapshots of the same relative tree under different roots;
 - hidden files being included by default;
@@ -412,7 +445,7 @@ Snapshot format and diff engine, from the rest of Stage 2:
 |---|---|
 | Per-directory rollups | `directory_rollup` stores own and cumulative bytes plus regular-file counts for every directory, including empty leaves, inside the snapshot transaction. |
 | Snapshot metadata | `snapshot` records root, scan time, host, tool version, duration, entry/error counts, apparent and allocated totals, and JSON scan options (threads, batch size, cross-mounts, excludes). |
-| Format versioning | `PRAGMA user_version` is 4. Versions 2 and 3 migrate in place; old snapshots without rollups still diff via the entry fallback. |
+| Format versioning | `PRAGMA user_version` is 5. Versions 2, 3, and 4 migrate in place; old snapshots without rollups still diff via the entry fallback, and read-only version-4 snapshots stay reportable. |
 | Diff any two snapshots | Compare newest snapshots across two databases, or select snapshots by id in one database. |
 | Added, removed, and moved directories | Added/removed directories are zero-filled; unchanged relocated subtrees are detected as moves with unique matching and nested-match collapsing. |
 | Top N tree or flat CSV | Tree selection ranks by direct regular-file growth, with `--top` and `--flat` CSV output. |
@@ -437,16 +470,18 @@ The stale-report slice from the roadmap:
 | Requirement | Implementation |
 |---|---|
 | Configurable threshold | `--older-than` accepts `d`, `w`, `m` (30 days), and `y` (365 days); the default is `365d`. Ages are measured at the snapshot's scan time. |
-| Group by owner, then top-level directory | One snapshot query streams stale regular files into per-UID groups, each with per-first-path-component subgroups; terminal output shows a two-level report and CSV emits one row per group. |
+| Group by owner, then top-level directory | One snapshot query streams stale regular files into per-identity groups, each with per-first-path-component subgroups; terminal output shows a two-level report and CSV emits one row per group. |
 | Estimate reclaimable capacity | Sums allocated bytes, which reflects blocks actually freed; falls back to apparent bytes with a note when the snapshot has no allocated sizes. |
-| Owner resolution foundation | UIDs resolve once each through the system user database and are cached. Orphaned UIDs become `uid:<n> [unresolved]` groups; missing ownership becomes `unknown owner`. |
+| Common owner interface | One `Owner` value represents Unix UID/GID ownership, Windows SID ownership, or unknown ownership. Numeric identities stay stable when names cannot be resolved. |
+| Unix and Windows lookup | UIDs and GIDs resolve once each through `getpwuid_r`/`getgrgid_r`; the Windows scanner records each entry's owner SID through `GetNamedSecurityInfoW`, and names resolve through `LookupAccountSidW` with the same cache. |
+| Optional LDAP | `--ldap-uri`/`--ldap-base` run an `ldapsearch` lookup only when the system account database has no entry. |
+| Team mapping | `--team-map` reads a plain-text map from account names, UIDs, GIDs, or SIDs to teams. The report adds a team summary and prefixes owner lines with the team. |
+| Unresolvable owners | Orphaned UIDs and SIDs become `uid:<n> [unresolved]` and `sid:<sid> [unresolved]` groups; missing ownership becomes `unknown owner`. |
 | Atime caveat | Reads `/proc/mounts` on Linux for `noatime`/`relatime`/`lazytime`/`strictatime`; otherwise compares atime with mtime across the snapshot. Falls back to mtime unless `--time-field` overrides it, and prints the reason. |
 | Terminal and CSV output | Human-readable summary or machine-readable CSV, with metadata and warnings on stderr in CSV mode. |
 
 Still open in Stage 3:
 
-- **Full owner resolver.** Windows SID lookup, optional LDAP, and a team/department mapping config
-  are not implemented; only Unix UID-to-name resolution is present.
 - **HTML reporter.** The terminal and CSV reporters are implemented; the static self-contained
   HTML report is not.
 - **Atime detection breadth.** Mount-option detection is Linux-only. Other platforms use the
@@ -465,6 +500,9 @@ Still open in Stage 3:
   matches `du`, but which path "owns" the bytes can vary between runs.
 - Allocated size is only measured directly on Unix. Other platforms fall back to apparent size,
   and `stale` reports reclaimable capacity as apparent bytes when allocated sizes are absent.
+- Windows scans capture the owner SID with one `GetNamedSecurityInfoW` call per entry. SID-to-name
+  lookup is cached per distinct owner, but the per-entry security lookup is inherently more
+  expensive than reading Unix ownership from metadata.
 - Mount-boundary detection compares device IDs, so it is enforced on Unix. On other platforms the
   option is accepted but cannot distinguish volumes.
 - Diff ranking uses regular-file bytes directly inside each directory. Symlink and special-file
@@ -472,4 +510,5 @@ Still open in Stage 3:
 - Move detection is conservative: it requires a unique basename/byte/file-count match and does
   not detect renames that also changed the subtree.
 - `stale` counts regular files only; symlinks and special files are not included in reclaimable
-  capacity. Names and teams for unresolved owners are the remaining owner-resolver work.
+  capacity. Unresolved owners stay visible under their numeric identity rather than being dropped
+  or silently merged into another group.

@@ -172,6 +172,38 @@ fn scan_records_times_and_ownership() {
     assert!(atime.unwrap() > 0);
 }
 
+#[cfg(windows)]
+#[test]
+fn scan_records_the_windows_owner_sid() {
+    let temp = TempDir::new("windows-sid");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("file.bin"), b"hello").unwrap();
+
+    let db = temp.path().join("snap.db");
+    scanner::scan(&ScanOptions::new(root, db.clone())).unwrap();
+
+    let connection = store::open_read(&db).unwrap();
+    let meta = store::read_snapshot(&connection, None).unwrap();
+    let (uid, gid, sid): (Option<u32>, Option<u32>, Option<String>) = connection
+        .query_row(
+            "SELECT uid, gid, sid FROM entry
+              WHERE snapshot_id = ?1 AND path = 'file.bin'",
+            [meta.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+
+    assert_eq!(uid, None);
+    assert_eq!(gid, None);
+    let sid = sid.expect("Windows scans must record the owner SID");
+    assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+
+    let mut owners = diskdelta::owners::OwnerCache::new();
+    let owner = owners.resolve_sid(&sid).clone();
+    assert_eq!(owner.sid.as_deref(), Some(sid.as_str()));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_are_recorded_without_following() {

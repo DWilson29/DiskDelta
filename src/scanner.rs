@@ -102,6 +102,7 @@ struct Entry {
     atime: Option<i64>,
     uid: Option<u32>,
     gid: Option<u32>,
+    sid: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,13 +114,14 @@ struct EntryMeta {
     atime: Option<i64>,
     uid: Option<u32>,
     gid: Option<u32>,
+    sid: Option<String>,
     device: u64,
     inode: u64,
     nlink: u64,
 }
 
 impl EntryMeta {
-    fn from_metadata(metadata: &fs::Metadata, file_type: fs::FileType) -> EntryMeta {
+    fn from_metadata(metadata: &fs::Metadata, file_type: fs::FileType, path: &Path) -> EntryMeta {
         let (device, inode, nlink) = identity(metadata);
         let (uid, gid) = ownership(metadata);
 
@@ -131,6 +133,7 @@ impl EntryMeta {
             atime: unix_time(metadata.accessed()),
             uid,
             gid,
+            sid: crate::owners::file_owner_sid(path),
             device,
             inode,
             nlink,
@@ -287,6 +290,7 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
             atime: meta.atime,
             uid: meta.uid,
             gid: meta.gid,
+            sid: meta.sid,
         });
 
         if batch.len() >= options.batch_size {
@@ -367,8 +371,8 @@ fn writer_loop(
     {
         let mut insert = transaction.prepare(
             "INSERT INTO entry
-                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
 
         while let Ok(message) = receiver.recv() {
@@ -385,6 +389,7 @@ fn writer_loop(
                             entry.atime,
                             entry.uid,
                             entry.gid,
+                            entry.sid,
                         ])?;
                         entries += 1;
                         total_bytes = total_bytes.saturating_add(entry.size);
@@ -536,7 +541,8 @@ fn process_read_dir(
             }
         };
 
-        let meta = EntryMeta::from_metadata(&metadata, entry.file_type());
+        let entry_path = entry.path();
+        let meta = EntryMeta::from_metadata(&metadata, entry.file_type(), &entry_path);
         if entry.file_type().is_dir() {
             let mount_boundary = crosses_mount_boundary(
                 config.cross_mounts,
