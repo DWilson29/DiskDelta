@@ -1718,11 +1718,14 @@ mod tests {
     fn html_report_shows_team_summary_and_owner_sections() {
         let conn = make_db();
         let id = make_snapshot(&conn, 2_000);
-        insert_file(&conn, id, "finance/old.bin", 1_000, 1_000, Some(old()), Some(old()), Some(1000));
-        insert_file(&conn, id, "exports/old.bin", 1_000, 1_000, Some(old()), Some(old()), Some(1000));
+        // Use a UID that does not resolve in the system account database on
+        // any platform, so the owner label is deterministic across CI runners.
+        let uid = 4_000_000_000;
+        insert_file(&conn, id, "finance/old.bin", 1_000, 1_000, Some(old()), Some(old()), Some(uid));
+        insert_file(&conn, id, "exports/old.bin", 1_000, 1_000, Some(old()), Some(old()), Some(uid));
 
         let mut cache = OwnerCache::new();
-        cache.set_team_map(crate::owners::TeamMap::parse("uid:1000 = Finance\n").unwrap());
+        cache.set_team_map(crate::owners::TeamMap::parse("uid:4000000000 = Finance\n").unwrap());
         let report = compute_with_cache(
             &conn,
             &store::read_snapshot(&conn, Some(id)).unwrap(),
@@ -1737,7 +1740,7 @@ mod tests {
 
         assert!(html.contains("<h2>Teams</h2>"), "{html}");
         assert!(html.contains("<td>Finance</td>"), "{html}");
-        assert!(html.contains("Finance: uid:1000"), "{html}");
+        assert!(html.contains("Finance: uid:4000000000"), "{html}");
         assert!(html.contains("pill-team"), "{html}");
         assert!(html.contains("<code>finance</code>"), "{html}");
         assert!(html.contains("<code>exports</code>"), "{html}");
