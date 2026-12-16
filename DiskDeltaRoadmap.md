@@ -78,7 +78,7 @@ the ncdu/dust comparison are still open.
 | 0. Feasibility spike | Complete | `scan` writes SQLite snapshots and reports throughput, peak RSS, and database size. |
 | 1. POC | Complete | Parallel scanner, synthetic generator, `scan`, and `diff` are implemented. The SQLite-versus-Parquet decision benchmark is still open. |
 | 2. MVP | Complete | Scanner hardening, per-directory rollups, format versioning, move-aware diffs, and flat CSV are implemented. The 50M-tree validation and ncdu/dust comparison are still open. |
-| 3. Stale data and owner attribution | In progress | Stale reports, cached Unix UID/GID resolution, optional LDAP fallback, Windows SID capture and lookup, team mapping, atime detection with mtime fallback, and terminal/CSV output are implemented. The HTML reporter and 10M-tree validation remain. |
+| 3. Stale data and owner attribution | Complete | Stale reports, cached Unix UID/GID resolution, optional LDAP fallback, Windows SID capture and lookup, team mapping, atime detection with mtime fallback, and terminal/CSV/HTML output are implemented. The 10M-tree validation run was deliberately skipped. |
 | 4. Watch mode and alerting | Planned | Not started. |
 | 5. NTFS fast path | Optional | Not started. |
 | 6. Release polish | Partially started | CI builds and tag-driven releases exist. Property tests, final benchmark documentation, and remaining packaging polish are open. |

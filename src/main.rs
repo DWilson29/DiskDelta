@@ -49,7 +49,7 @@ fn usage() -> &'static str {
                 [--exclude GLOB]... [--cross-mounts]
   diskdelta diff <old.db> <new.db> [--old-id N] [--new-id N] [--top N] [--flat]
   diskdelta stale <snapshot.db> [--id N] [--older-than AGE] [--time-field FIELD]
-                  [--top N] [--top-dirs N] [--csv]
+                  [--top N] [--top-dirs N] [--csv] [--html FILE]
                   [--team-map FILE] [--ldap-uri URI --ldap-base DN]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
   diskdelta help
@@ -61,7 +61,8 @@ with --old-id and --new-id. --top 0 means no limit.
 stale reports regular files untouched for --older-than (default 365d), grouped
 by owner and then top-level directory. AGE accepts d, w, m (30 days), and y
 (365 days). --time-field may be atime or mtime; by default the report detects
-whether atime is reliable and falls back to mtime when it is not.
+whether atime is reliable and falls back to mtime when it is not. --html writes
+a self-contained static HTML report in addition to the terminal or CSV output.
 
 --team-map reads a plain-text map from account or group names to teams, for
 example 'alice = Finance' or 'uid:1003 = Finance'. --ldap-uri and --ldap-base
@@ -110,6 +111,7 @@ struct StaleCommand {
     top_owners: usize,
     top_dirs: usize,
     csv: bool,
+    html: Option<PathBuf>,
     team_map: Option<PathBuf>,
     ldap_uri: Option<String>,
     ldap_base: Option<String>,
@@ -284,6 +286,7 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
     let mut top_owners: usize = 20;
     let mut top_dirs: usize = 20;
     let mut csv = false;
+    let mut html: Option<PathBuf> = None;
     let mut team_map: Option<PathBuf> = None;
     let mut ldap_uri: Option<String> = None;
     let mut ldap_base: Option<String> = None;
@@ -336,6 +339,17 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
                 top_dirs = parse_usize(OsStr::new(value), "--top-dirs")?;
             }
             Some("--csv") => csv = true,
+            Some("--html") => {
+                let value = take_value(args, &mut index, "--html")?;
+                set_once(&mut html, PathBuf::from(value), "HTML output")?;
+            }
+            Some(value) if value.starts_with("--html=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --html requires a path".to_string());
+                }
+                set_once(&mut html, PathBuf::from(path), "HTML output")?;
+            }
             Some("--team-map") => {
                 let value = take_value(args, &mut index, "--team-map")?;
                 set_once(&mut team_map, PathBuf::from(value), "team map")?;
@@ -403,6 +417,7 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
         top_owners,
         top_dirs,
         csv,
+        html,
         team_map,
         ldap_uri,
         ldap_base,
@@ -757,6 +772,15 @@ fn run_stale(command: StaleCommand) -> Result<(), String> {
     let report = stale::compute_with_cache(&connection, &meta, &options, &mut owners)
         .map_err(|e| e.to_string())?;
 
+    if let Some(path) = &command.html {
+        let html = stale::render_html(&report, command.top_owners, command.top_dirs);
+        std::fs::write(path, html)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        // Keep stdout machine-readable in CSV mode and consistent in terminal
+        // mode: the confirmation belongs on stderr.
+        eprintln!("html report written to {}", path.display());
+    }
+
     if command.csv {
         eprintln!(
             "snapshot #{}  root={}  scanned_at={}",
@@ -936,6 +960,7 @@ mod tests {
             "--csv",
             "--team-map",
             "teams.conf",
+            "--html=report.html",
             "--ldap-uri=ldap://directory.example",
             "--ldap-base",
             "dc=example,dc=com",
@@ -949,6 +974,7 @@ mod tests {
                 assert_eq!(stale.top_owners, 0);
                 assert_eq!(stale.top_dirs, 5);
                 assert!(stale.csv);
+                assert_eq!(stale.html, Some(PathBuf::from("report.html")));
                 assert_eq!(stale.team_map, Some(PathBuf::from("teams.conf")));
                 assert_eq!(
                     stale.ldap_uri.as_deref(),
@@ -967,6 +993,7 @@ mod tests {
                 assert_eq!(stale.top_owners, 20);
                 assert_eq!(stale.top_dirs, 20);
                 assert!(!stale.csv);
+                assert_eq!(stale.html, None);
                 assert_eq!(stale.team_map, None);
                 assert_eq!(stale.ldap_uri, None);
                 assert_eq!(stale.ldap_base, None);

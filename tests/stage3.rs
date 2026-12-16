@@ -311,3 +311,111 @@ fn team_map_labels_reports_and_adds_a_csv_column() {
     let row = lines.next().expect("one owner/directory row");
     assert!(row.ends_with(",Finance"), "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn html_report_is_written_beside_the_terminal_report() {
+    let now = diskdelta::unix_now();
+    let ten_days = now - 10 * 86_400;
+    let euid = unsafe { libc::geteuid() };
+
+    let temp = TempDir::new("html");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("finance")).unwrap();
+    fs::write(root.join("finance/old.bin"), vec![0u8; 4_096]).unwrap();
+    set_times(&root.join("finance/old.bin"), ten_days, ten_days);
+
+    let db = temp.path().join("snap.db");
+    scanner::scan(&options(&root, &db)).unwrap();
+
+    let team_map = temp.path().join("teams.conf");
+    fs::write(&team_map, format!("uid:{euid} = Finance\n")).unwrap();
+    let html_path = temp.path().join("report.html");
+    let binary = env!("CARGO_BIN_EXE_diskdelta");
+
+    let output = Command::new(binary)
+        .arg("stale")
+        .arg(&db)
+        .arg("--time-field")
+        .arg("mtime")
+        .arg("--older-than")
+        .arg("7d")
+        .arg("--team-map")
+        .arg(&team_map)
+        .arg("--html")
+        .arg(&html_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("html report written to {}", html_path.display())),
+        "{stderr}"
+    );
+    // The terminal report still goes to stdout.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("reclaimable:"), "{stdout}");
+
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+    assert!(html.contains("<style>"), "{html}");
+    assert!(html.contains("Finance"), "{html}");
+    assert!(html.contains("<td>Finance</td>"), "{html}");
+    assert!(html.contains("<code>finance</code>"), "{html}");
+    assert!(html.contains("mtime"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert!(html.trim_end().ends_with("</html>"), "{html}");
+}
+
+#[cfg(unix)]
+#[test]
+fn html_report_is_still_written_in_csv_mode() {
+    let now = diskdelta::unix_now();
+    let ten_days = now - 10 * 86_400;
+
+    let temp = TempDir::new("html-csv");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("data/old.bin"), vec![0u8; 2_048]).unwrap();
+    set_times(&root.join("data/old.bin"), ten_days, ten_days);
+
+    let db = temp.path().join("snap.db");
+    scanner::scan(&options(&root, &db)).unwrap();
+    let html_path = temp.path().join("report.html");
+    let binary = env!("CARGO_BIN_EXE_diskdelta");
+
+    let output = Command::new(binary)
+        .arg("stale")
+        .arg(&db)
+        .arg("--time-field")
+        .arg("mtime")
+        .arg("--older-than")
+        .arg("7d")
+        .arg("--csv")
+        .arg("--html")
+        .arg(&html_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // stdout remains valid CSV while stderr carries the metadata and the
+    // HTML confirmation.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("owner,uid,resolved,top_dir,files,"), "{stdout}");
+    assert!(!stdout.contains("html report"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("html report written to"), "{stderr}");
+
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("data"), "{html}");
+    assert!(html.trim_end().ends_with("</html>"), "{html}");
+}

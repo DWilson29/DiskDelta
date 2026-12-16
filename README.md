@@ -12,10 +12,10 @@ still here.
 
 The **Stage 3 stale-report and owner-resolver** slices are also implemented: a configurable age
 threshold, grouping by owner and then top-level directory, reclaimable-capacity estimates, atime
-reliability detection with an mtime fallback, terminal plus CSV output, and an owner resolver with
-cached Unix UID/GID lookup, optional LDAP fallback, Windows SID capture and lookup, and a
-team-map config file.
-The HTML reporter and the 10M-tree validation remain open.
+reliability detection with an mtime fallback, terminal, CSV, and self-contained HTML output, and an
+owner resolver with cached Unix UID/GID lookup, optional LDAP fallback, Windows SID capture and
+lookup, and a team-map config file.
+The 10M-tree validation has not been run.
 
 ## Build
 
@@ -170,6 +170,12 @@ top-level directory:
 diskdelta stale snapshots.db --older-than 365d
 ```
 
+Write a self-contained HTML report as well:
+
+```sh
+diskdelta stale snapshots.db --older-than 365d --team-map teams.conf --html stale.html
+```
+
 ```text
 snapshot #1  root=/data/share  scanned_at=1796356361
 stale threshold: 365d (31536000s), evaluated at scan time
@@ -199,6 +205,7 @@ Options:
 | `--top <n>` | Number of owner groups to show (default 20, `0` = unlimited) |
 | `--top-dirs <n>` | Top-level directories per owner (default 20, `0` = unlimited) |
 | `--csv` | Emit one row per owner/directory group instead of the terminal summary |
+| `--html <file>` | Write a self-contained static HTML report (in addition to terminal or CSV output) |
 | `--team-map <file>` | Map account names, UIDs, GIDs, or SIDs to teams or departments |
 | `--ldap-uri <uri>` | LDAP server for the optional `ldapsearch` fallback (requires `--ldap-base`) |
 | `--ldap-base <dn>` | LDAP search base for the optional `ldapsearch` fallback (requires `--ldap-uri`) |
@@ -223,6 +230,14 @@ other platforms it compares atime and mtime across the sampled files. Unless `--
 is forced, it falls back to mtime when atime looks unreliable and prints the reason in the report.
 The roadmap calls this out because silently labeling live data as stale would damage trust in the
 tool.
+
+**HTML report.** `--html report.html` writes a static, self-contained page: all styles are inline,
+there are no scripts or external assets, and the file opens offline or can be published as-is. The
+page shows summary cards, the atime reliability warning and mtime fallback, team totals, and a
+table per owner with its top-level directories. Owner names, paths, SIDs, and team names are HTML
+escaped, scan times are shown in UTC, and `--top`/`--top-dirs` limit what the page includes. The
+HTML report can be combined with `--csv`; the confirmation line goes to stderr so stdout stays
+machine-readable.
 
 Owners are resolved once per distinct identity and cached. On Unix, UIDs and GIDs resolve through
 the system user and group databases; when an account is missing, `--ldap-uri`/`--ldap-base` can
@@ -423,7 +438,8 @@ Coverage includes:
 - atime selection with per-entry and whole-snapshot mtime fallback;
 - reclaimable capacity using allocated bytes, falling back to apparent bytes;
 - unresolved owners kept as their own group;
-- CLI smoke tests for `scan`, `diff`, and `stale` (terminal and CSV).
+- HTML report generation, including escaping untrusted owner names, SIDs, and paths;
+- CLI smoke tests for `scan`, `diff`, and `stale` (terminal, CSV, and HTML).
 
 ## Stage 2 implementations
 
@@ -479,16 +495,16 @@ The stale-report slice from the roadmap:
 | Unresolvable owners | Orphaned UIDs and SIDs become `uid:<n> [unresolved]` and `sid:<sid> [unresolved]` groups; missing ownership becomes `unknown owner`. |
 | Atime caveat | Reads `/proc/mounts` on Linux for `noatime`/`relatime`/`lazytime`/`strictatime`; otherwise compares atime with mtime across the snapshot. Falls back to mtime unless `--time-field` overrides it, and prints the reason. |
 | Terminal and CSV output | Human-readable summary or machine-readable CSV, with metadata and warnings on stderr in CSV mode. |
+| HTML report | `--html` writes a self-contained static page with inline styles, summary cards, team totals, and per-owner directory tables; all dynamic text is escaped and scan times are shown in UTC. |
 
 Still open in Stage 3:
 
-- **HTML reporter.** The terminal and CSV reporters are implemented; the static self-contained
-  HTML report is not.
+- **10M-tree validation.** The report streams files instead of holding them in memory, but it has
+  only been exercised on small fixtures so far. The roadmap's exit criterion calls for a report
+  from a 10M synthetic tree; that validation run has not been done.
 - **Atime detection breadth.** Mount-option detection is Linux-only. Other platforms use the
   atime-versus-mtime heuristic and label the result as a suspicion rather than a proven mount
   fact.
-- **Scale validation.** The report streams files instead of holding them in memory, but it has
-  only been exercised on small fixtures so far.
 
 ## Notes and limitations
 

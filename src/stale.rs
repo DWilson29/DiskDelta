@@ -654,15 +654,56 @@ fn unescape_mount_field(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn threshold_label(threshold_seconds: i64) -> String {
+    let days = threshold_seconds as f64 / SECONDS_PER_DAY as f64;
+    if (days.fract()).abs() < f64::EPSILON {
+        format!("{}d", days as u64)
+    } else {
+        format!("{days:.1}d")
+    }
+}
+
+fn atime_reliability_label(reliability: AtimeReliability) -> &'static str {
+    match reliability {
+        AtimeReliability::Reliable => "reliable",
+        AtimeReliability::SuspectedUnreliable => "suspected unreliable",
+        AtimeReliability::Unreliable => "unreliable",
+        AtimeReliability::NotRecorded => "not recorded",
+        AtimeReliability::NoFiles => "not applicable",
+    }
+}
+
+/// Totals per team, used by the terminal and HTML summaries. Owners without a
+/// team are grouped under `unassigned`.
+fn team_totals(report: &StaleReport) -> Vec<(String, u64, u64)> {
+    let mut teams: HashMap<String, (u64, u64)> = HashMap::new();
+    for owner in &report.owners {
+        let entry = teams
+            .entry(
+                owner
+                    .team
+                    .clone()
+                    .unwrap_or_else(|| "unassigned".to_string()),
+            )
+            .or_insert((0, 0));
+        entry.0 = entry
+            .0
+            .saturating_add(reclaimable_owner(owner, report.allocated_available));
+        entry.1 = entry.1.saturating_add(owner.files);
+    }
+
+    let mut teams: Vec<(String, u64, u64)> = teams
+        .into_iter()
+        .map(|(team, (bytes, files))| (team, bytes, files))
+        .collect();
+    teams.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    teams
+}
+
 /// Render the human-readable report.
 pub fn render_terminal(report: &StaleReport, top_owners: usize, top_dirs: usize) -> String {
     let mut out = String::new();
-    let threshold_days = report.threshold_seconds as f64 / SECONDS_PER_DAY as f64;
-    let threshold = if (threshold_days.fract()).abs() < f64::EPSILON {
-        format!("{}d", threshold_days as u64)
-    } else {
-        format!("{threshold_days:.1}d")
-    };
+    let threshold = threshold_label(report.threshold_seconds);
 
     let _ = writeln!(
         out,
@@ -685,13 +726,7 @@ pub fn render_terminal(report: &StaleReport, top_owners: usize, top_dirs: usize)
         }
     );
 
-    let atime_label = match report.atime.reliability {
-        AtimeReliability::Reliable => "reliable",
-        AtimeReliability::SuspectedUnreliable => "suspected unreliable",
-        AtimeReliability::Unreliable => "unreliable",
-        AtimeReliability::NotRecorded => "not recorded",
-        AtimeReliability::NoFiles => "not applicable",
-    };
+    let atime_label = atime_reliability_label(report.atime.reliability);
     let _ = writeln!(out, "atime: {atime_label} ({})", report.atime.reason);
 
     if report.time_field == TimeField::Mtime
@@ -751,25 +786,8 @@ pub fn render_terminal(report: &StaleReport, top_owners: usize, top_dirs: usize)
     }
 
     if report.owners.iter().any(|owner| owner.team.is_some()) {
-        let mut teams: HashMap<String, (u64, u64)> = HashMap::new();
-        for owner in &report.owners {
-            let entry = teams
-                .entry(owner.team.clone().unwrap_or_else(|| "unassigned".to_string()))
-                .or_insert((0, 0));
-            entry.0 = entry
-                .0
-                .saturating_add(reclaimable_owner(owner, report.allocated_available));
-            entry.1 = entry.1.saturating_add(owner.files);
-        }
-
-        let mut teams: Vec<(String, u64, u64)> = teams
-            .into_iter()
-            .map(|(team, (bytes, files))| (team, bytes, files))
-            .collect();
-        teams.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
         let _ = writeln!(out, "\nteams:");
-        for (team, bytes, files) in teams {
+        for (team, bytes, files) in team_totals(report) {
             let _ = writeln!(
                 out,
                 "  {:<24}  {:>10}  {}",
@@ -871,6 +889,382 @@ pub fn render_csv(report: &StaleReport) -> String {
             );
         }
     }
+
+    out
+}
+
+const HTML_STYLE: &str = r#"
+:root {
+  color-scheme: light dark;
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --fg: #1f2933;
+  --muted: #62717f;
+  --border: #d8e0e7;
+  --accent: #0b6e99;
+  --accent-soft: #e3f2f9;
+  --danger: #a4321f;
+  --danger-soft: #fdecea;
+  --warning: #8a5a00;
+  --warning-soft: #fff6dd;
+  --ok: #1f6b3a;
+  --ok-soft: #e7f6ec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11171d;
+    --surface: #18212a;
+    --surface-alt: #1e2933;
+    --fg: #e7edf3;
+    --muted: #9babb9;
+    --border: #2d3d4b;
+    --accent: #63b8dd;
+    --accent-soft: #173442;
+    --danger: #ff9b86;
+    --danger-soft: #3a1d17;
+    --warning: #f2c76b;
+    --warning-soft: #362c14;
+    --ok: #7fd39b;
+    --ok-soft: #16301f;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+h1 { margin: 0 0 0.25rem; font-size: 1.65rem; letter-spacing: -0.01em; }
+h2 { margin: 2.25rem 0 0.75rem; font-size: 1.15rem; }
+h3 { margin: 0; font-size: 1.05rem; font-weight: 600; }
+.meta { margin: 0; color: var(--muted); font-size: 0.92rem; overflow-wrap: anywhere; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.9rem; margin: 1.5rem 0 1rem; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.15rem; }
+.card.primary { background: var(--accent-soft); border-color: transparent; }
+.card-label { color: var(--muted); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.card-value { font-size: 1.45rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.card-note { color: var(--muted); font-size: 0.82rem; }
+.notice { border-radius: 9px; padding: 0.8rem 1rem; margin: 1rem 0; border: 1px solid transparent; font-size: 0.92rem; }
+.notice-warning { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 25%, transparent); }
+.notice-danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 25%, transparent); }
+.notice-ok { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 25%, transparent); }
+.notice-info { background: var(--surface-alt); border-color: var(--border); }
+.notice strong { display: block; margin-bottom: 0.15rem; }
+.owner { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.1rem; margin-bottom: 0.9rem; }
+.owner-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 0.8rem; margin-bottom: 0.65rem; }
+.owner-total { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--muted); }
+.pill { display: inline-block; border-radius: 999px; padding: 0.08rem 0.55rem; font-size: 0.76rem; font-weight: 600; }
+.pill-team { background: var(--accent-soft); color: var(--accent); }
+.pill-warn { background: var(--warning-soft); color: var(--warning); }
+table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-size: 0.78rem; letter-spacing: 0.03em; text-transform: uppercase; font-weight: 600; }
+tbody tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.more { color: var(--muted); font-size: 0.86rem; margin: 0.45rem 0 0; }
+.teams { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.82rem; }
+"#;
+
+fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format a Unix timestamp as UTC. The report has no timezone database
+/// dependency, so UTC is stated explicitly rather than guessed.
+fn format_utc(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let within_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = within_day / 3_600;
+    let minute = (within_day % 3_600) / 60;
+    let second = within_day % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Convert a count of days since 1970-01-01 to a civil date. Implements the
+/// days-to-civil algorithm from Howard Hinnant's chrono-compatible formulas.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097; // [0, 146096]
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Render a self-contained static HTML report. Styles are inline and there are
+/// no external assets, so the file works offline and can be published as-is.
+pub fn render_html(report: &StaleReport, top_owners: usize, top_dirs: usize) -> String {
+    let mut out = String::new();
+    let threshold = threshold_label(report.threshold_seconds);
+    let atime_label = atime_reliability_label(report.atime.reliability);
+    let reclaimable_total = report.reclaimable_bytes();
+
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    let _ = writeln!(
+        out,
+        "<title>DiskDelta stale report — {}</title>",
+        html_escape(&report.root)
+    );
+    out.push_str("<style>");
+    out.push_str(HTML_STYLE);
+    out.push_str("</style>\n</head>\n<body>\n<main>\n");
+
+    out.push_str("<header>\n<h1>Stale data report</h1>\n");
+    let _ = writeln!(
+        out,
+        "<p class=\"meta\">snapshot #{} · root <code>{}</code> · scanned {}</p>",
+        report.snapshot_id,
+        html_escape(&report.root),
+        format_utc(report.scanned_at)
+    );
+    out.push_str("</header>\n");
+
+    out.push_str("<section class=\"cards\" aria-label=\"Summary\">\n");
+    let reclaimable_note = if report.allocated_available {
+        "allocated bytes"
+    } else {
+        "apparent bytes (allocated size not recorded)"
+    };
+    let _ = writeln!(
+        out,
+        "<div class=\"card primary\"><span class=\"card-label\">Reclaimable</span>\
+         <span class=\"card-value\" title=\"{} bytes\">{}</span>\
+         <span class=\"card-note\">{reclaimable_note}</span></div>",
+        reclaimable_total,
+        html_escape(&human_bytes(reclaimable_total))
+    );
+    let _ = writeln!(
+        out,
+        "<div class=\"card\"><span class=\"card-label\">Stale files</span>\
+         <span class=\"card-value\">{}</span>\
+         <span class=\"card-note\">regular files only</span></div>",
+        format_count(report.files)
+    );
+    let _ = writeln!(
+        out,
+        "<div class=\"card\"><span class=\"card-label\">Threshold</span>\
+         <span class=\"card-value\">{}</span>\
+         <span class=\"card-note\">evaluated at scan time</span></div>",
+        html_escape(&threshold)
+    );
+    let field_note = if report.time_field_explicit {
+        "explicitly selected"
+    } else {
+        "chosen automatically"
+    };
+    let _ = writeln!(
+        out,
+        "<div class=\"card\"><span class=\"card-label\">Time field</span>\
+         <span class=\"card-value\">{}</span>\
+         <span class=\"card-note\">atime {} · {field_note}</span></div>",
+        report.time_field.as_str(),
+        html_escape(atime_label)
+    );
+    out.push_str("</section>\n");
+
+    let _ = writeln!(
+        out,
+        "<div class=\"notice notice-info\"><strong>Apparent size</strong>\
+         The stale files total {} apparent; reclaimable capacity uses {}.</div>",
+        html_escape(&human_bytes(report.apparent_bytes)),
+        if report.allocated_available {
+            "allocated bytes, which reflects the blocks actually freed"
+        } else {
+            "apparent bytes because this snapshot has no allocated sizes"
+        }
+    );
+
+    if !matches!(
+        report.atime.reliability,
+        AtimeReliability::Reliable | AtimeReliability::NoFiles
+    ) {
+        let _ = writeln!(
+            out,
+            "<div class=\"notice notice-warning\"><strong>Access times are {atime_label}</strong>{}</div>",
+            html_escape(&report.atime.reason)
+        );
+        if report.time_field == TimeField::Mtime && !report.time_field_explicit {
+            out.push_str(
+                "<div class=\"notice notice-info\">This report uses <strong style=\"display:inline\">mtime</strong> \
+                 for staleness instead of atime, because atime cannot be trusted here.</div>\n",
+            );
+        } else if report.time_field == TimeField::Atime && report.time_field_explicit {
+            out.push_str(
+                "<div class=\"notice notice-warning\">atime was forced with --time-field, so this report \
+                 uses it despite the warning above.</div>\n",
+            );
+        }
+    }
+
+    if report.time_field == TimeField::Atime && report.time_fallback_entries > 0 {
+        let _ = writeln!(
+            out,
+            "<div class=\"notice notice-info\">{} stale entries had no atime and used mtime instead.</div>",
+            format_count(report.time_fallback_entries)
+        );
+    }
+    if report.unknown_timestamps > 0 {
+        let _ = writeln!(
+            out,
+            "<div class=\"notice notice-info\">{} regular files had no usable timestamp and were excluded.</div>",
+            format_count(report.unknown_timestamps)
+        );
+    }
+
+    if report.files == 0 {
+        out.push_str(
+            "<div class=\"notice notice-ok\"><strong>No stale files found</strong>\
+             No regular file matched this threshold.</div>\n",
+        );
+        out.push_str(
+            "<footer>Generated by DiskDelta. Staleness is measured at the snapshot's scan time. \
+             Only regular files are counted.</footer>\n</main>\n</body>\n</html>\n",
+        );
+        return out;
+    }
+
+    if report.owners.iter().any(|owner| owner.team.is_some()) {
+        out.push_str("<h2>Teams</h2>\n<div class=\"teams\">\n<table>\n<thead><tr>");
+        out.push_str("<th scope=\"col\">Team</th><th scope=\"col\" class=\"num\">Reclaimable</th>");
+        out.push_str("<th scope=\"col\" class=\"num\">Files</th></tr></thead>\n<tbody>\n");
+        for (team, bytes, files) in team_totals(report) {
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td class=\"num\" title=\"{} bytes\">{}</td><td class=\"num\">{}</td></tr>",
+                html_escape(&team),
+                bytes,
+                html_escape(&human_bytes(bytes)),
+                format_count(files)
+            );
+        }
+        out.push_str("</tbody>\n</table>\n</div>\n");
+    }
+
+    out.push_str("<h2>Owners</h2>\n");
+    let owner_limit = limit(top_owners, report.owners.len());
+    for owner in report.owners.iter().take(owner_limit) {
+        let label = if owner.is_resolved() {
+            owner.label()
+        } else if owner.uid.is_some() || owner.sid.is_some() {
+            format!("{} [unresolved]", owner.label())
+        } else {
+            "unknown owner".to_string()
+        };
+        let owner_bytes = reclaimable_owner(owner, report.allocated_available);
+
+        out.push_str("<article class=\"owner\">\n<div class=\"owner-head\">\n");
+        let _ = writeln!(out, "<h3>{}</h3>", html_escape(&label));
+        if let Some(team) = &owner.team {
+            let _ = writeln!(out, "<span class=\"pill pill-team\">{}</span>", html_escape(team));
+        }
+        if !owner.is_resolved() && (owner.uid.is_some() || owner.sid.is_some()) {
+            out.push_str("<span class=\"pill pill-warn\">unresolved</span>\n");
+        }
+        if let Some(uid) = owner.uid {
+            let _ = writeln!(out, "<span class=\"muted\">uid {uid}</span>");
+        } else if let Some(sid) = &owner.sid {
+            let _ = writeln!(
+                out,
+                "<span class=\"muted\"><code>{}</code></span>",
+                html_escape(sid)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "<span class=\"owner-total\" title=\"{} bytes\">{} · {}</span>",
+            owner_bytes,
+            html_escape(&human_bytes(owner_bytes)),
+            files_label(owner.files)
+        );
+        out.push_str("</div>\n<table>\n<thead><tr>");
+        out.push_str("<th scope=\"col\">Top-level directory</th>");
+        out.push_str("<th scope=\"col\" class=\"num\">Reclaimable</th>");
+        out.push_str("<th scope=\"col\" class=\"num\">Files</th>");
+        out.push_str("<th scope=\"col\" class=\"num\">Apparent</th>");
+        out.push_str("</tr></thead>\n<tbody>\n");
+
+        let dir_limit = limit(top_dirs, owner.dirs.len());
+        for dir in owner.dirs.iter().take(dir_limit) {
+            let dir_bytes = reclaimable(dir, report.allocated_available);
+            let _ = writeln!(
+                out,
+                "<tr><td><code>{}</code></td>\
+                 <td class=\"num\" title=\"{} bytes\">{}</td>\
+                 <td class=\"num\">{}</td>\
+                 <td class=\"num muted\" title=\"{} bytes\">{}</td></tr>",
+                html_escape(&dir.path),
+                dir_bytes,
+                html_escape(&human_bytes(dir_bytes)),
+                format_count(dir.files),
+                dir.apparent_bytes,
+                html_escape(&human_bytes(dir.apparent_bytes))
+            );
+        }
+        out.push_str("</tbody>\n</table>\n");
+        if dir_limit < owner.dirs.len() {
+            let _ = writeln!(
+                out,
+                "<p class=\"more\">{} more directories are hidden; raise --top-dirs to include them.</p>",
+                format_count((owner.dirs.len() - dir_limit) as u64)
+            );
+        }
+        out.push_str("</article>\n");
+    }
+
+    if owner_limit < report.owners.len() {
+        let _ = writeln!(
+            out,
+            "<p class=\"more\">{} more owners are hidden; raise --top to include them.</p>",
+            format_count((report.owners.len() - owner_limit) as u64)
+        );
+    }
+
+    out.push_str(
+        "<footer>Generated by DiskDelta. Staleness is measured at the snapshot's scan time. \
+         Only regular files are counted, and unresolved owners keep their numeric identity so \
+         orphaned data stays visible.</footer>\n</main>\n</body>\n</html>\n",
+    );
 
     out
 }
@@ -1275,5 +1669,103 @@ mod tests {
     fn mount_fields_are_unescaped() {
         assert_eq!(unescape_mount_field("/data\\040share"), "/data share");
         assert_eq!(unescape_mount_field("/plain"), "/plain");
+    }
+
+    #[test]
+    fn html_report_is_self_contained_and_escapes_untrusted_text() {
+        let conn = make_db();
+        let id = make_snapshot(&conn, 500);
+
+        // A SID and a path are both attacker-controlled inputs from the scanned
+        // tree, so the HTML reporter must escape them.
+        conn.execute(
+            "INSERT INTO entry
+                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid)
+             VALUES (?1, ?2, ?3, 1000, 500, ?4, ?4, NULL, NULL, ?5)",
+            params![
+                id,
+                "<b>/old.bin",
+                KIND_FILE,
+                old(),
+                "S-1-5-21-<script>alert(1)</script>"
+            ],
+        )
+        .unwrap();
+
+        let report = compute(
+            &conn,
+            &store::read_snapshot(&conn, Some(id)).unwrap(),
+            &StaleOptions {
+                threshold_seconds: YEAR,
+                time_field: Some(TimeField::Mtime),
+            },
+        )
+        .unwrap();
+        let html = render_html(&report, 20, 20);
+
+        assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+        assert!(html.contains("<style>"), "{html}");
+        assert!(!html.contains("<script"), "untrusted markup leaked: {html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
+        assert!(html.contains("<code>&lt;b&gt;</code>"), "{html}");
+        assert!(html.contains("Reclaimable"), "{html}");
+        assert!(html.contains("2020-09-13 12:26:40 UTC"), "{html}");
+        assert!(html.contains("atime reliable · explicitly selected"), "{html}");
+        assert!(html.contains("500 B"), "{html}");
+    }
+
+    #[test]
+    fn html_report_shows_team_summary_and_owner_sections() {
+        let conn = make_db();
+        let id = make_snapshot(&conn, 2_000);
+        insert_file(&conn, id, "finance/old.bin", 1_000, 1_000, Some(old()), Some(old()), Some(1000));
+        insert_file(&conn, id, "exports/old.bin", 1_000, 1_000, Some(old()), Some(old()), Some(1000));
+
+        let mut cache = OwnerCache::new();
+        cache.set_team_map(crate::owners::TeamMap::parse("uid:1000 = Finance\n").unwrap());
+        let report = compute_with_cache(
+            &conn,
+            &store::read_snapshot(&conn, Some(id)).unwrap(),
+            &StaleOptions {
+                threshold_seconds: YEAR,
+                time_field: Some(TimeField::Mtime),
+            },
+            &mut cache,
+        )
+        .unwrap();
+        let html = render_html(&report, 20, 20);
+
+        assert!(html.contains("<h2>Teams</h2>"), "{html}");
+        assert!(html.contains("<td>Finance</td>"), "{html}");
+        assert!(html.contains("Finance: uid:1000"), "{html}");
+        assert!(html.contains("pill-team"), "{html}");
+        assert!(html.contains("<code>finance</code>"), "{html}");
+        assert!(html.contains("<code>exports</code>"), "{html}");
+    }
+
+    #[test]
+    fn html_report_handles_an_empty_result_and_generic_helpers() {
+        let conn = make_db();
+        let id = make_snapshot(&conn, 0);
+        insert_file(&conn, id, "fresh.bin", 10, 0, Some(fresh()), Some(fresh()), Some(1000));
+
+        let report = compute(
+            &conn,
+            &store::read_snapshot(&conn, Some(id)).unwrap(),
+            &StaleOptions {
+                threshold_seconds: YEAR,
+                time_field: Some(TimeField::Mtime),
+            },
+        )
+        .unwrap();
+        let html = render_html(&report, 20, 20);
+        assert!(html.contains("No stale files found"), "{html}");
+        assert!(html.contains("</html>"), "{html}");
+
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(html_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&#39;");
     }
 }
