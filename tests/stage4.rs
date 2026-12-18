@@ -194,6 +194,164 @@ fn schedule_writes_task_scheduler_xml_and_cron_files() {
 }
 
 #[test]
+fn baseline_flags_growth_above_rolling_average_for_directories_and_owners() {
+    let temp = TempDir::new("baseline");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    let growing = root.join("data/growing.bin");
+    fs::write(&growing, vec![0u8; 10_000]).unwrap();
+    fs::write(root.join("logs/steady.bin"), vec![0u8; 5_000]).unwrap();
+    let db = temp.path().join("snapshots.db");
+
+    let scan_at = |bytes: usize, timestamp: i64, snapshot_id: i64| {
+        fs::write(&growing, vec![0u8; bytes]).unwrap();
+        let output = Command::new(binary())
+            .arg("scan")
+            .arg(&root)
+            .arg("--out")
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute(
+                "UPDATE snapshot SET scanned_at = ?1 WHERE id = ?2",
+                rusqlite::params![timestamp, snapshot_id],
+            )
+            .unwrap();
+    };
+
+    // Three steady snapshots growing 10 KB/day, then a 70 KB jump.
+    scan_at(10_000, 1_000_000, 1);
+    scan_at(20_000, 1_000_000 + 86_400, 2);
+    scan_at(30_000, 1_000_000 + 2 * 86_400, 3);
+    scan_at(100_000, 1_000_000 + 3 * 86_400, 4);
+
+    let output = Command::new(binary())
+        .arg("baseline")
+        .arg(&db)
+        .arg("--window")
+        .arg("3")
+        .arg("--multiplier")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("grouping: directory"), "{stdout}");
+    assert!(stdout.contains("above baseline: 2"), "{stdout}");
+    assert!(stdout.contains("ABOVE"), "{stdout}");
+    assert!(stdout.contains("data"), "{stdout}");
+    assert!(stdout.contains("logs"), "{stdout}");
+
+    // CSV output is machine-readable and flags the growing directory.
+    let output = Command::new(binary())
+        .arg("baseline")
+        .arg(&db)
+        .arg("--csv")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let csv = String::from_utf8_lossy(&output.stdout);
+    assert!(csv.starts_with("status,group,current_bytes"), "{csv}");
+    let data_row = csv
+        .lines()
+        .find(|line| line.contains(",data,"))
+        .expect("data row in baseline CSV");
+    assert!(data_row.starts_with("above,"), "{csv}");
+    assert!(data_row.contains("100000"), "{csv}");
+
+    // The minimum absolute growth guard suppresses the alert.
+    let output = Command::new(binary())
+        .arg("baseline")
+        .arg(&db)
+        .arg("--min-growth")
+        .arg("100k")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("above baseline: 0"), "{stdout}");
+    assert!(!stdout.contains("ABOVE"), "{stdout}");
+
+    // Owner grouping applies the team map and reports the same spike. Unix
+    // scans record a UID while Windows scans record a SID, so key the map by
+    // the identity the platform actually stored.
+    let team_map = temp.path().join("teams.conf");
+    #[cfg(unix)]
+    let owner_key = format!("uid:{}", unsafe { libc::geteuid() });
+    #[cfg(windows)]
+    let owner_key = {
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        let sid: String = connection
+            .query_row(
+                "SELECT sid FROM entry
+                  WHERE path = 'data/growing.bin' AND sid IS NOT NULL
+                  ORDER BY snapshot_id DESC
+                  LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        format!("sid:{sid}")
+    };
+    #[cfg(not(any(unix, windows)))]
+    let owner_key = "uid:0".to_string();
+    fs::write(&team_map, format!("{owner_key} = Finance\n")).unwrap();
+    let output = Command::new(binary())
+        .arg("baseline")
+        .arg(&db)
+        .arg("--group-by")
+        .arg("owner")
+        .arg("--team-map")
+        .arg(&team_map)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("grouping: owner"), "{stdout}");
+    assert!(stdout.contains("Finance:"), "{stdout}");
+    assert!(stdout.contains("ABOVE"), "{stdout}");
+
+    // A baseline needs at least three snapshots.
+    let temp_small = TempDir::new("baseline-small");
+    let root_small = temp_small.path().join("tree");
+    fs::create_dir_all(&root_small).unwrap();
+    fs::write(root_small.join("a.bin"), b"a").unwrap();
+    let db_small = temp_small.path().join("snap.db");
+    let output = Command::new(binary())
+        .arg("scan")
+        .arg(&root_small)
+        .arg("--out")
+        .arg(&db_small)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = Command::new(binary())
+        .arg("baseline")
+        .arg(&db_small)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("at least 3 snapshots"), "{stderr}");
+}
+
+#[test]
 fn watch_scans_immediately_and_repeats_on_the_interval() {
     let temp = TempDir::new("watch");
     let root = temp.path().join("tree");

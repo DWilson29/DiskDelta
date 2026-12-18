@@ -19,8 +19,9 @@ The 10M-tree validation has not been run.
 
 **Stage 4 watch mode and alerting** is in progress. Scheduling is implemented: `watch` scans on an
 interval in the foreground, and `schedule` generates ready-to-install cron, systemd timer, or
-Windows Task Scheduler configuration from the same scan job. Baselines, alerts, retention, and
-noise control are still to come.
+Windows Task Scheduler configuration from the same scan job. Baselines are implemented with a
+configurable rolling-average growth-rate model per directory or owner and a minimum-absolute-growth
+guard. Alerts and retention are still to come.
 
 ## Build
 
@@ -267,6 +268,64 @@ group:research = Research
 Team keys are applied most-specific first: SID, UID, GID, account name, group name, then the
 default. The terminal report adds a team summary and prefixes each owner line with its team;
 CSV emits the team in its own column.
+
+### `baseline`
+
+Compare the newest snapshot's growth with a rolling baseline built from recent snapshots:
+
+```sh
+diskdelta baseline snapshots.db
+diskdelta baseline snapshots.db --group-by owner --window 7 --multiplier 2.5 --min-growth 100M
+diskdelta baseline snapshots.db --csv
+```
+
+```text
+baseline: snapshot #4  root=/data/share  scanned_at=1796615561
+history: snapshots #1..#3 (3 snapshots, 2 baseline intervals)
+method: rolling average per day, multiplier 2.00x, minimum growth 100.0 MB
+grouping: directory  groups: 6  above baseline: 1
+
+STATE  CURRENT       LATEST      RATE/DAY      BASE/DAY   RATIO  group
+ABOVE   60.3 GB   +32.0 MB   +32.0 MB/day   +4.0 MB/day   8.00x  data/logs
+ok      60.0 GB  +200.0 KB  +200.0 KB/day  +100.0 KB/day   2.00x  data/cache
+```
+
+The method is intentionally simple and fully configurable:
+
+1. The newest snapshot (or `--id`) is the current snapshot.
+2. Up to `--window` preceding snapshots (default 5) are loaded in order as history. At least two
+   preceding snapshots are required, so a baseline needs at least three snapshots.
+3. Growth for each consecutive interval is normalized to bytes per day using the snapshots'
+   `scanned_at` timestamps, so irregular scan schedules do not distort rates.
+4. Each group's baseline is the arithmetic mean of its historical interval rates. The latest
+   interval is compared with `baseline * multiplier`.
+5. A group is marked `ABOVE` only when the latest growth is both greater than that threshold and
+   strictly greater than `--min-growth`. When the baseline is zero or negative, any positive latest
+   growth clears the rate threshold and is governed by the minimum-growth guard.
+
+Directory grouping reads the per-directory rollups, so it stays fast on large snapshots. Owner
+grouping aggregates regular files by identity and uses the same cached resolver, `--team-map`, and
+optional LDAP lookup as `stale`. Rows sort flagged groups first, then by latest growth.
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--id <n>` | Current snapshot id (default: newest in the database) |
+| `--group-by <dir\|owner>` | Group by snapshot-relative directory path or resolved owner (default `dir`) |
+| `--window <n>` | Number of preceding snapshots used as baseline history (default 5, minimum 2) |
+| `--multiplier <x>` | Flag growth above baseline rate times this value (default 2.0) |
+| `--min-growth <bytes>` | Minimum absolute latest growth required to flag a group (default 0; accepts `k`, `M`, `G`, `T`) |
+| `--top <n>` | Number of groups to show (default 20, `0` = unlimited) |
+| `--csv` | Emit CSV instead of the terminal table |
+| `--team-map <file>` | Map accounts, UIDs, GIDs, or SIDs to teams for owner labels |
+| `--ldap-uri <uri>`, `--ldap-base <dn>` | Optional `ldapsearch` fallback for owner names (given together) |
+
+CSV columns:
+
+```csv
+status,group,current_bytes,latest_delta_bytes,latest_rate_bytes_per_day,baseline_rate_bytes_per_day,threshold_bytes_per_day,ratio
+```
 
 ### `watch`
 
@@ -540,7 +599,9 @@ Coverage includes:
 - CLI smoke tests for `scan`, `diff`, and `stale` (terminal, CSV, and HTML);
 - watch-mode interval parsing, repeated scans, and `--runs` termination;
 - scheduler generation for cron, systemd, and Task Scheduler, including quoting, XML escaping,
-  explicit cron expressions, and unsupported-interval rejection.
+  explicit cron expressions, and unsupported-interval rejection;
+- baseline rolling-average growth rates, window limits, multiplier thresholds, minimum-growth
+  noise suppression, directory and owner grouping, CSV output, and insufficient-history errors.
 
 ## Stage 2 implementations
 
@@ -609,22 +670,21 @@ Still open in Stage 3:
 
 ## Stage 4 implementations
 
-The scheduling slice is implemented; the rest of Stage 4 is still open.
+Scheduling and baselines are implemented; alert delivery and retention are still open.
 
 | Requirement | Implementation |
 |---|---|
 | Scheduling | `watch` scans immediately and repeats on `--every` until stopped or `--runs` is reached. `schedule` generates cron, systemd service+timer, or Windows Task Scheduler XML for a one-shot `diskdelta scan` per tick, forwarding scan options and quoting arguments for each format. |
-| Baselines | Not started. |
+| Baselines | `baseline` computes a rolling mean growth rate per day from up to `--window` preceding snapshots and compares the latest interval against `baseline * --multiplier`. Supports `--group-by dir` (rollup totals) or `--group-by owner` (cached owner/team resolution), optional `--id`, and terminal or CSV output. |
 | Alerts | Not started (planned: webhook first, then Slack/email wrappers). |
 | Retention | Not started (planned: prune old snapshots by age/count with optional thinning). |
-| Noise control | Not started (planned: minimum absolute growth in addition to percentage thresholds). |
+| Noise control | `--min-growth` sets a minimum absolute latest growth; groups are marked `ABOVE` only when both the multiplier threshold and the absolute guard are exceeded. Alert delivery will reuse this guard. |
 
 Still open in Stage 4:
 
-- **Baselines and alerting.** No growth-rate model, webhook/alert delivery, or configurable alert
-  thresholds yet.
+- **Alerting.** Baseline reports mark groups above threshold, but there is no webhook, Slack, or
+  email delivery yet.
 - **Retention.** Snapshot databases grow without bound until pruning is implemented.
-- **Noise control.** The minimum-absolute-growth guard is not implemented because alerts are not.
 - **Unattended validation.** The roadmap's exit check — running unattended for a week against a
   changing tree — has not been run.
 
