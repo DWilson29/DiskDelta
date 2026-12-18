@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use diskdelta::baseline::{self, BaselineOptions, GroupBy, DEFAULT_MULTIPLIER, DEFAULT_TOP, DEFAULT_WINDOW};
 use diskdelta::owners::{LdapConfig, OwnerCache, TeamMap};
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
 use diskdelta::schedule::{self, ScheduleSpec, Scheduler};
@@ -42,6 +43,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Scan(command) => run_scan(command),
         Command::Diff(command) => run_diff(command),
         Command::Stale(command) => run_stale(command),
+        Command::Baseline(command) => run_baseline(command),
         Command::Watch(command) => run_watch(command),
         Command::Schedule(command) => run_schedule(command),
         Command::Gen(command) => run_gen(command),
@@ -56,6 +58,10 @@ fn usage() -> &'static str {
   diskdelta stale <snapshot.db> [--id N] [--older-than AGE] [--time-field FIELD]
                   [--top N] [--top-dirs N] [--csv] [--html FILE]
                   [--team-map FILE] [--ldap-uri URI --ldap-base DN]
+  diskdelta baseline <snapshot.db> [--id N] [--group-by dir|owner]
+                    [--window N] [--multiplier X] [--min-growth BYTES]
+                    [--top N] [--csv]
+                    [--team-map FILE] [--ldap-uri URI --ldap-base DN]
   diskdelta watch <path> --out <snapshot.db> --every INTERVAL [--runs N]
                   [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
   diskdelta schedule <path> --out <snapshot.db>
@@ -79,6 +85,13 @@ a self-contained static HTML report in addition to the terminal or CSV output.
 --team-map reads a plain-text map from account or group names to teams, for
 example 'alice = Finance' or 'uid:1003 = Finance'. --ldap-uri and --ldap-base
 opt in to an ldapsearch fallback when the system user database has no entry.
+
+baseline compares the newest snapshot's growth with a rolling average of
+recent snapshots, grouped by directory (default) or owner. --window N is the
+number of preceding snapshots used as history (default 5, at least 2 required).
+Each interval's growth is normalized to bytes per day; a group is marked ABOVE
+when its latest growth exceeds the historical mean multiplied by --multiplier
+(default 2.0) and exceeds --min-growth (default 0). --top 0 means no limit.
 
 watch scans immediately and then repeats every INTERVAL while the process runs,
 appending a snapshot each time. INTERVAL accepts s, m, h, d, and w units (for
@@ -108,6 +121,7 @@ enum Command {
     Scan(ScanCommand),
     Diff(DiffCommand),
     Stale(StaleCommand),
+    Baseline(BaselineCommand),
     Watch(WatchCommand),
     Schedule(ScheduleCommand),
     Gen(GenCommand),
@@ -145,6 +159,20 @@ struct StaleCommand {
     ldap_base: Option<String>,
 }
 
+struct BaselineCommand {
+    db: PathBuf,
+    id: Option<i64>,
+    group_by: GroupBy,
+    window: usize,
+    multiplier: f64,
+    min_growth_bytes: u64,
+    top: usize,
+    csv: bool,
+    team_map: Option<PathBuf>,
+    ldap_uri: Option<String>,
+    ldap_base: Option<String>,
+}
+
 struct WatchCommand {
     scan: ScanCommand,
     interval_seconds: u64,
@@ -176,6 +204,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         "scan" => parse_scan(&args[1..]),
         "diff" => parse_diff(&args[1..]),
         "stale" => parse_stale(&args[1..]),
+        "baseline" => parse_baseline(&args[1..]),
         "watch" => parse_watch(&args[1..]),
         "schedule" => parse_schedule(&args[1..]),
         "gen" | "generate" => parse_gen(&args[1..]),
@@ -464,6 +493,183 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
         top_dirs,
         csv,
         html,
+        team_map,
+        ldap_uri,
+        ldap_base,
+    }))
+}
+
+fn parse_baseline(args: &[OsString]) -> Result<Command, String> {
+    let mut db: Option<PathBuf> = None;
+    let mut id: Option<i64> = None;
+    let mut group_by: Option<GroupBy> = None;
+    let mut window: Option<usize> = None;
+    let mut multiplier: Option<f64> = None;
+    let mut min_growth_bytes: Option<u64> = None;
+    let mut top: Option<usize> = None;
+    let mut csv = false;
+    let mut team_map: Option<PathBuf> = None;
+    let mut ldap_uri: Option<String> = None;
+    let mut ldap_base: Option<String> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--id") => {
+                let value = take_value(args, &mut index, "--id")?;
+                set_once(&mut id, parse_snapshot_id(value, "--id")?, "snapshot id")?;
+            }
+            Some(value) if value.starts_with("--id=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut id,
+                    parse_snapshot_id(OsStr::new(value), "--id")?,
+                    "snapshot id",
+                )?;
+            }
+            Some("--group-by") | Some("--by") => {
+                let flag = if text == Some("--by") {
+                    "--by"
+                } else {
+                    "--group-by"
+                };
+                let value = take_value(args, &mut index, flag)?;
+                set_once(&mut group_by, parse_group_by(value, flag)?, "grouping")?;
+            }
+            Some(value) if value.starts_with("--group-by=") || value.starts_with("--by=") => {
+                let flag = if value.starts_with("--by=") {
+                    "--by"
+                } else {
+                    "--group-by"
+                };
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut group_by,
+                    parse_group_by(OsStr::new(value), flag)?,
+                    "grouping",
+                )?;
+            }
+            Some("--window") => {
+                let value = take_value(args, &mut index, "--window")?;
+                set_once(&mut window, parse_window(value)?, "window")?;
+            }
+            Some(value) if value.starts_with("--window=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(&mut window, parse_window(OsStr::new(value))?, "window")?;
+            }
+            Some("--multiplier") => {
+                let value = take_value(args, &mut index, "--multiplier")?;
+                set_once(
+                    &mut multiplier,
+                    parse_multiplier(value, "--multiplier")?,
+                    "multiplier",
+                )?;
+            }
+            Some(value) if value.starts_with("--multiplier=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut multiplier,
+                    parse_multiplier(OsStr::new(value), "--multiplier")?,
+                    "multiplier",
+                )?;
+            }
+            Some("--min-growth") => {
+                let value = take_value(args, &mut index, "--min-growth")?;
+                set_once(
+                    &mut min_growth_bytes,
+                    parse_count(value, "--min-growth")?,
+                    "minimum growth",
+                )?;
+            }
+            Some(value) if value.starts_with("--min-growth=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut min_growth_bytes,
+                    parse_count(OsStr::new(value), "--min-growth")?,
+                    "minimum growth",
+                )?;
+            }
+            Some("--top") => {
+                let value = take_value(args, &mut index, "--top")?;
+                set_once(&mut top, parse_usize(value, "--top")?, "top")?;
+            }
+            Some(value) if value.starts_with("--top=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(&mut top, parse_usize(OsStr::new(value), "--top")?, "top")?;
+            }
+            Some("--csv") => csv = true,
+            Some("--team-map") => {
+                let value = take_value(args, &mut index, "--team-map")?;
+                set_once(&mut team_map, PathBuf::from(value), "team map")?;
+            }
+            Some(value) if value.starts_with("--team-map=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --team-map requires a path".to_string());
+                }
+                set_once(&mut team_map, PathBuf::from(path), "team map")?;
+            }
+            Some("--ldap-uri") => {
+                let value = take_value(args, &mut index, "--ldap-uri")?;
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(value, "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-uri=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(OsStr::new(text), "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some("--ldap-base") => {
+                let value = take_value(args, &mut index, "--ldap-base")?;
+                set_once(
+                    &mut ldap_base,
+                    parse_text(value, "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-base=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_base,
+                    parse_text(OsStr::new(text), "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => set_once(&mut db, PathBuf::from(arg), "snapshot database")?,
+        }
+
+        index += 1;
+    }
+
+    let db = db.ok_or_else(|| "error: baseline requires a snapshot database".to_string())?;
+    if ldap_uri.is_some() != ldap_base.is_some() {
+        return Err(
+            "error: --ldap-uri and --ldap-base must be given together".to_string(),
+        );
+    }
+
+    Ok(Command::Baseline(BaselineCommand {
+        db,
+        id,
+        group_by: group_by.unwrap_or(GroupBy::Directory),
+        window: window.unwrap_or(DEFAULT_WINDOW),
+        multiplier: multiplier.unwrap_or(DEFAULT_MULTIPLIER),
+        min_growth_bytes: min_growth_bytes.unwrap_or(0),
+        top: top.unwrap_or(DEFAULT_TOP),
+        csv,
         team_map,
         ldap_uri,
         ldap_base,
@@ -831,6 +1037,36 @@ fn parse_time_field(value: &OsStr, flag: &str) -> Result<TimeField, String> {
         .ok_or_else(|| format!("error: {flag} must be atime or mtime (got '{text}')"))
 }
 
+fn parse_group_by(value: &OsStr, flag: &str) -> Result<GroupBy, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires dir or owner"))?;
+    GroupBy::parse(text)
+        .ok_or_else(|| format!("error: {flag} must be dir or owner (got '{text}')"))
+}
+
+fn parse_window(value: &OsStr) -> Result<usize, String> {
+    let parsed = parse_usize(value, "--window")?;
+    if parsed < 2 {
+        return Err("error: --window must be at least 2 snapshots".to_string());
+    }
+    Ok(parsed)
+}
+
+fn parse_multiplier(value: &OsStr, flag: &str) -> Result<f64, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires a number"))?;
+    let parsed: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("error: {flag} requires a number"))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(format!("error: {flag} must be greater than zero"));
+    }
+    Ok(parsed)
+}
+
 /// Parse an age such as `365`, `90d`, `12w`, `18m`, or `2y`. Months are 30
 /// days and years are 365 days, matching the roadmap's example semantics.
 fn parse_age_seconds(value: &OsStr, flag: &str) -> Result<i64, String> {
@@ -1076,6 +1312,36 @@ fn run_stale(command: StaleCommand) -> Result<(), String> {
         "{}",
         stale::render_terminal(&report, command.top_owners, command.top_dirs)
     );
+    Ok(())
+}
+
+fn run_baseline(command: BaselineCommand) -> Result<(), String> {
+    let connection = store::open_read(&command.db)
+        .map_err(|err| format!("{}: {err}", command.db.display()))?;
+    let options = BaselineOptions {
+        group_by: command.group_by,
+        window: command.window,
+        multiplier: command.multiplier,
+        min_growth_bytes: command.min_growth_bytes,
+    };
+
+    let mut owners = OwnerCache::new();
+    if let Some(path) = &command.team_map {
+        let team_map = TeamMap::load(path).map_err(|e| e.to_string())?;
+        owners.set_team_map(team_map);
+    }
+    if let (Some(uri), Some(base)) = (&command.ldap_uri, &command.ldap_base) {
+        owners.set_ldap(LdapConfig::new(uri.clone(), base.clone()));
+    }
+
+    let report = baseline::compute_with_cache(&connection, command.id, &options, &mut owners)
+        .map_err(|e| e.to_string())?;
+
+    if command.csv {
+        print!("{}", baseline::render_csv(&report, command.top));
+    } else {
+        print!("{}", baseline::render_terminal(&report, command.top));
+    }
     Ok(())
 }
 
@@ -1416,6 +1682,79 @@ mod tests {
     fn stale_requires_one_database() {
         assert!(parse_command(&os(&["stale"])).is_err());
         assert!(parse_command(&os(&["stale", "a.db", "b.db"])).is_err());
+    }
+
+    #[test]
+    fn baseline_parses_options_and_rejects_invalid_values() {
+        let command = parse_command(&os(&[
+            "baseline",
+            "snap.db",
+            "--id",
+            "4",
+            "--group-by",
+            "owner",
+            "--window",
+            "3",
+            "--multiplier=1.5",
+            "--min-growth",
+            "10M",
+            "--top",
+            "0",
+            "--csv",
+            "--team-map",
+            "teams.conf",
+            "--ldap-uri=ldap://directory.example",
+            "--ldap-base",
+            "dc=example,dc=com",
+        ]))
+        .unwrap();
+        match command {
+            Command::Baseline(baseline) => {
+                assert_eq!(baseline.db, PathBuf::from("snap.db"));
+                assert_eq!(baseline.id, Some(4));
+                assert_eq!(baseline.group_by, GroupBy::Owner);
+                assert_eq!(baseline.window, 3);
+                assert_eq!(baseline.multiplier, 1.5);
+                assert_eq!(baseline.min_growth_bytes, 10_000_000);
+                assert_eq!(baseline.top, 0);
+                assert!(baseline.csv);
+                assert_eq!(baseline.team_map, Some(PathBuf::from("teams.conf")));
+                assert_eq!(
+                    baseline.ldap_uri.as_deref(),
+                    Some("ldap://directory.example")
+                );
+                assert_eq!(baseline.ldap_base.as_deref(), Some("dc=example,dc=com"));
+            }
+            _ => panic!("expected baseline"),
+        }
+
+        let command = parse_command(&os(&["baseline", "snap.db"])).unwrap();
+        match command {
+            Command::Baseline(baseline) => {
+                assert_eq!(baseline.group_by, GroupBy::Directory);
+                assert_eq!(baseline.window, DEFAULT_WINDOW);
+                assert_eq!(baseline.multiplier, DEFAULT_MULTIPLIER);
+                assert_eq!(baseline.min_growth_bytes, 0);
+                assert_eq!(baseline.top, DEFAULT_TOP);
+                assert!(!baseline.csv);
+            }
+            _ => panic!("expected baseline"),
+        }
+
+        assert!(parse_command(&os(&["baseline"])).is_err());
+        assert!(parse_command(&os(&["baseline", "a.db", "b.db"])).is_err());
+        assert!(parse_command(&os(&["baseline", "snap.db", "--window", "1"])).is_err());
+        assert!(parse_command(&os(&["baseline", "snap.db", "--multiplier", "0"])).is_err());
+        assert!(parse_command(&os(&["baseline", "snap.db", "--multiplier", "nan"])).is_err());
+        assert!(parse_command(&os(&["baseline", "snap.db", "--group-by", "team"])).is_err());
+        assert!(parse_command(&os(&["baseline", "snap.db", "--by=dir"])).is_ok());
+        assert!(parse_command(&os(&[
+            "baseline",
+            "snap.db",
+            "--ldap-uri",
+            "ldap://directory.example"
+        ]))
+        .is_err());
     }
 
     #[test]
