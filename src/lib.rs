@@ -4,6 +4,7 @@ pub mod diff;
 pub mod exclude;
 pub mod owners;
 pub mod scanner;
+pub mod schedule;
 pub mod stale;
 pub mod store;
 pub mod synth;

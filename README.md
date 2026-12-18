@@ -17,6 +17,11 @@ owner resolver with cached Unix UID/GID lookup, optional LDAP fallback, Windows 
 lookup, and a team-map config file.
 The 10M-tree validation has not been run.
 
+**Stage 4 watch mode and alerting** is in progress. Scheduling is implemented: `watch` scans on an
+interval in the foreground, and `schedule` generates ready-to-install cron, systemd timer, or
+Windows Task Scheduler configuration from the same scan job. Baselines, alerts, retention, and
+noise control are still to come.
+
 ## Build
 
 ```sh
@@ -263,6 +268,99 @@ Team keys are applied most-specific first: SID, UID, GID, account name, group na
 default. The terminal report adds a team summary and prefixes each owner line with its team;
 CSV emits the team in its own column.
 
+### `watch`
+
+Scan immediately and keep appending snapshots on an interval:
+
+```sh
+diskdelta watch /data/share --out snapshots.db --every 24h
+```
+
+`--every` accepts `s`, `m`, `h`, `d`, and `w` units, including compound values such as `1h30m`.
+Every scan uses the same `--threads`, `--batch`, `--exclude`, and `--cross-mounts` options as
+`scan`. Scan summaries go to stdout and run progress goes to stderr. A failed scan is logged and
+retried on the next interval; invalid roots or options fail before the loop starts. `--runs N`
+stops after N scans (useful for smoke tests or one-shot wrappers).
+
+```text
+watch: scan 1 starting
+watch: scan 1 complete
+snapshot #1 written to snapshots.db
+  entries:   102000
+  ...
+watch: sleeping 24h before the next scan
+```
+
+For unattended operation, prefer a host scheduler over a long-lived foreground process: if the
+host reboots, a cron entry, systemd timer, or Task Scheduler task keeps running without a manual
+restart. `schedule` generates those configurations.
+
+### `schedule`
+
+Generate scheduler configuration for a recurring `diskdelta scan`:
+
+```sh
+# systemd user service + timer (the default on Linux)
+diskdelta schedule /data/share --out /var/lib/diskdelta/snapshots.db \
+  --every 1h --format systemd --output-dir ./scheduler
+
+# cron (the default on macOS and other Unix)
+diskdelta schedule /data/share --out /var/lib/diskdelta/snapshots.db \
+  --every 15m --format cron --output-dir ./scheduler
+
+# Windows Task Scheduler (the default on Windows)
+diskdelta schedule C:\Data\Share --out C:\ProgramData\DiskDelta\snapshots.db ^
+  --every 1h --format task-scheduler --name DiskDelta --output-dir .\scheduler
+```
+
+Without `--output-dir`, the generated configuration is printed to stdout. A single-file format
+(cron or Task Scheduler) prints just the file contents, so it can be redirected; systemd prints
+its service and timer with filename headers. With `--output-dir`, files are written and their
+paths are printed.
+
+| Option | Meaning |
+|---|---|
+| `--every <interval>` | Scan cadence; required for systemd and Task Scheduler |
+| `--cron <expr>` | Explicit five-field cron expression or `@macro` (cron format only) |
+| `--format <name>` | `cron`, `systemd`, or `task-scheduler` (default: platform-appropriate) |
+| `--name <name>` | Unit/file/task name prefix (default `diskdelta`; letters, digits, `.`, `_`, `-`) |
+| `--binary <path>` | Binary to invoke (default: path of the running `diskdelta` executable) |
+| `--output-dir <dir>` | Write generated files here instead of printing them |
+| `--threads`, `--batch`, `--exclude`, `--cross-mounts` | Forwarded to each scheduled `scan` |
+
+**systemd.** Writes `<name>.service` and `<name>.timer`. The timer starts one interval after
+activation and repeats after each service run (`OnActiveSec` / `OnUnitActiveSec`), so scans do not
+overlap. Install as a user unit with:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp scheduler/diskdelta.service scheduler/diskdelta.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now diskdelta.timer
+```
+
+**cron.** Writes `<name>.cron` with a ready crontab line. Install with `crontab scheduler/diskdelta.cron`
+(this replaces the current crontab) or merge the line into an existing crontab. Cron fields repeat
+from their boundaries, so `--every` is accepted only when cron can express the interval exactly
+(minutes that divide the hour, hours that divide the day, daily, or weekly). For other cadences
+such as every 45 minutes or every 2 days, pass an explicit expression instead, for example
+`--cron '30 2 * * *'` or `--cron '0 2 */2 * *'`. Cron does not prevent a slow scan from
+overlapping the next tick; use systemd or Task Scheduler if scans can outlast the interval.
+
+**Task Scheduler.** Writes `<name>.xml` with a repeating `TimeTrigger` and
+`MultipleInstancesPolicy=IgnoreNew`. Import it with:
+
+```bat
+schtasks /Create /TN "DiskDelta" /XML scheduler\diskdelta.xml
+```
+
+The generated task runs as the current user with an interactive logon token. Adjust the task's
+principal in Task Scheduler (or with `schtasks /RU` / `/RP`) if it needs to run while logged out or
+with elevated access.
+
+Intervals accept `s`, `m`, `h`, `d`, and `w`; plain integers are seconds. The scheduler invokes a
+one-shot `diskdelta scan` per tick, so no daemon stays resident between runs.
+
 ### `gen`
 
 Generate a synthetic fixture tree with a realistic shape: many small files, a long tail of
@@ -439,7 +537,10 @@ Coverage includes:
 - reclaimable capacity using allocated bytes, falling back to apparent bytes;
 - unresolved owners kept as their own group;
 - HTML report generation, including escaping untrusted owner names, SIDs, and paths;
-- CLI smoke tests for `scan`, `diff`, and `stale` (terminal, CSV, and HTML).
+- CLI smoke tests for `scan`, `diff`, and `stale` (terminal, CSV, and HTML);
+- watch-mode interval parsing, repeated scans, and `--runs` termination;
+- scheduler generation for cron, systemd, and Task Scheduler, including quoting, XML escaping,
+  explicit cron expressions, and unsupported-interval rejection.
 
 ## Stage 2 implementations
 
@@ -505,6 +606,27 @@ Still open in Stage 3:
 - **Atime detection breadth.** Mount-option detection is Linux-only. Other platforms use the
   atime-versus-mtime heuristic and label the result as a suspicion rather than a proven mount
   fact.
+
+## Stage 4 implementations
+
+The scheduling slice is implemented; the rest of Stage 4 is still open.
+
+| Requirement | Implementation |
+|---|---|
+| Scheduling | `watch` scans immediately and repeats on `--every` until stopped or `--runs` is reached. `schedule` generates cron, systemd service+timer, or Windows Task Scheduler XML for a one-shot `diskdelta scan` per tick, forwarding scan options and quoting arguments for each format. |
+| Baselines | Not started. |
+| Alerts | Not started (planned: webhook first, then Slack/email wrappers). |
+| Retention | Not started (planned: prune old snapshots by age/count with optional thinning). |
+| Noise control | Not started (planned: minimum absolute growth in addition to percentage thresholds). |
+
+Still open in Stage 4:
+
+- **Baselines and alerting.** No growth-rate model, webhook/alert delivery, or configurable alert
+  thresholds yet.
+- **Retention.** Snapshot databases grow without bound until pruning is implemented.
+- **Noise control.** The minimum-absolute-growth guard is not implemented because alerts are not.
+- **Unattended validation.** The roadmap's exit check — running unattended for a week against a
+  changing tree — has not been run.
 
 ## Notes and limitations
 

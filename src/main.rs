@@ -2,9 +2,12 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use diskdelta::owners::{LdapConfig, OwnerCache, TeamMap};
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
+use diskdelta::schedule::{self, ScheduleSpec, Scheduler};
 use diskdelta::stale::{self, StaleOptions, TimeField, DEFAULT_OLDER_THAN_DAYS};
 use diskdelta::synth::{self, GenOptions};
 use diskdelta::{diff, store, human_bytes, human_bytes_signed};
@@ -39,6 +42,8 @@ fn run(command: Command) -> Result<(), String> {
         Command::Scan(command) => run_scan(command),
         Command::Diff(command) => run_diff(command),
         Command::Stale(command) => run_stale(command),
+        Command::Watch(command) => run_watch(command),
+        Command::Schedule(command) => run_schedule(command),
         Command::Gen(command) => run_gen(command),
     }
 }
@@ -51,6 +56,13 @@ fn usage() -> &'static str {
   diskdelta stale <snapshot.db> [--id N] [--older-than AGE] [--time-field FIELD]
                   [--top N] [--top-dirs N] [--csv] [--html FILE]
                   [--team-map FILE] [--ldap-uri URI --ldap-base DN]
+  diskdelta watch <path> --out <snapshot.db> --every INTERVAL [--runs N]
+                  [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
+  diskdelta schedule <path> --out <snapshot.db>
+                  [--every INTERVAL | --cron EXPR]
+                  [--format cron|systemd|task-scheduler] [--name NAME]
+                  [--binary PATH] [--output-dir DIR]
+                  [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
   diskdelta help
 
@@ -68,6 +80,20 @@ a self-contained static HTML report in addition to the terminal or CSV output.
 example 'alice = Finance' or 'uid:1003 = Finance'. --ldap-uri and --ldap-base
 opt in to an ldapsearch fallback when the system user database has no entry.
 
+watch scans immediately and then repeats every INTERVAL while the process runs,
+appending a snapshot each time. INTERVAL accepts s, m, h, d, and w units (for
+example 30m, 24h, or 1h30m). --runs N stops after N scans (default: unlimited);
+scan errors are logged and retried on the next interval.
+
+schedule writes ready-to-install scheduler configuration for the same scan job
+instead of running a long-lived process. --format defaults to systemd on Linux,
+Task Scheduler on Windows, and cron elsewhere. --every is required for systemd
+and Task Scheduler; cron accepts --every when cron can express the interval
+exactly, or an explicit five-field --cron expression (for example '0 2 * * *').
+--binary defaults to the current executable. Without --output-dir the generated
+file is printed to stdout (systemd prints its service and timer files with
+headers); with --output-dir the files are written there.
+
 --exclude may be repeated. A pattern without / matches a file name at any
 depth (for example '*.tmp' or 'node_modules'); a pattern with / matches the
 snapshot-relative path (for example 'data/cache/**').
@@ -82,6 +108,8 @@ enum Command {
     Scan(ScanCommand),
     Diff(DiffCommand),
     Stale(StaleCommand),
+    Watch(WatchCommand),
+    Schedule(ScheduleCommand),
     Gen(GenCommand),
 }
 
@@ -117,6 +145,22 @@ struct StaleCommand {
     ldap_base: Option<String>,
 }
 
+struct WatchCommand {
+    scan: ScanCommand,
+    interval_seconds: u64,
+    runs: Option<u64>,
+}
+
+struct ScheduleCommand {
+    scan: ScanCommand,
+    scheduler: Scheduler,
+    interval_seconds: Option<u64>,
+    cron_expression: Option<String>,
+    name: String,
+    binary: String,
+    output_dir: Option<PathBuf>,
+}
+
 struct GenCommand {
     options: GenOptions,
 }
@@ -132,6 +176,8 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         "scan" => parse_scan(&args[1..]),
         "diff" => parse_diff(&args[1..]),
         "stale" => parse_stale(&args[1..]),
+        "watch" => parse_watch(&args[1..]),
+        "schedule" => parse_schedule(&args[1..]),
         "gen" | "generate" => parse_gen(&args[1..]),
         // Keep the Stage 0 invocation working: `diskdelta <path>` scans.
         _ => parse_scan(args),
@@ -424,6 +470,203 @@ fn parse_stale(args: &[OsString]) -> Result<Command, String> {
     }))
 }
 
+fn parse_watch(args: &[OsString]) -> Result<Command, String> {
+    let mut interval_seconds: Option<u64> = None;
+    let mut runs: Option<u64> = None;
+    let mut scan_args: Vec<OsString> = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--every") => {
+                let value = take_value(args, &mut index, "--every")?;
+                let seconds = parse_interval_flag(value, "--every")?;
+                if interval_seconds.replace(seconds).is_some() {
+                    return Err("error: --every given more than once".to_string());
+                }
+            }
+            Some(value) if value.starts_with("--every=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                let seconds = parse_interval_flag(OsStr::new(value), "--every")?;
+                if interval_seconds.replace(seconds).is_some() {
+                    return Err("error: --every given more than once".to_string());
+                }
+            }
+            Some("--runs") => {
+                let value = take_value(args, &mut index, "--runs")?;
+                runs = Some(parse_positive_u64(value, "--runs")?);
+            }
+            Some(value) if value.starts_with("--runs=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                runs = Some(parse_positive_u64(OsStr::new(value), "--runs")?);
+            }
+            _ => scan_args.push(arg.clone()),
+        }
+
+        index += 1;
+    }
+
+    let interval_seconds =
+        interval_seconds.ok_or_else(|| "error: watch requires --every INTERVAL".to_string())?;
+    let scan = match parse_scan(&scan_args)? {
+        Command::Scan(scan) => scan,
+        Command::Help => return Ok(Command::Help),
+        _ => unreachable!("parse_scan only returns scan or help"),
+    };
+    if scan.out.is_none() {
+        return Err("error: watch requires --out <snapshot.db>".to_string());
+    }
+
+    Ok(Command::Watch(WatchCommand {
+        scan,
+        interval_seconds,
+        runs,
+    }))
+}
+
+fn parse_schedule(args: &[OsString]) -> Result<Command, String> {
+    let mut scheduler: Option<Scheduler> = None;
+    let mut interval_seconds: Option<u64> = None;
+    let mut cron_expression: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut binary: Option<String> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut scan_args: Vec<OsString> = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--format") => {
+                let value = take_value(args, &mut index, "--format")?;
+                let parsed = parse_scheduler(value, "--format")?;
+                set_once(&mut scheduler, parsed, "format")?;
+            }
+            Some(value) if value.starts_with("--format=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                let parsed = parse_scheduler(OsStr::new(value), "--format")?;
+                set_once(&mut scheduler, parsed, "format")?;
+            }
+            Some("--every") => {
+                let value = take_value(args, &mut index, "--every")?;
+                let seconds = parse_interval_flag(value, "--every")?;
+                set_once(&mut interval_seconds, seconds, "interval")?;
+            }
+            Some(value) if value.starts_with("--every=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                let seconds = parse_interval_flag(OsStr::new(value), "--every")?;
+                set_once(&mut interval_seconds, seconds, "interval")?;
+            }
+            Some("--cron") => {
+                let value = take_value(args, &mut index, "--cron")?;
+                let expression = parse_text(value, "--cron")?;
+                set_once(&mut cron_expression, expression, "cron expression")?;
+            }
+            Some(value) if value.starts_with("--cron=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                let expression = parse_text(OsStr::new(value), "--cron")?;
+                set_once(&mut cron_expression, expression, "cron expression")?;
+            }
+            Some("--name") => {
+                let value = take_value(args, &mut index, "--name")?;
+                let name_value = parse_schedule_name(value)?;
+                set_once(&mut name, name_value, "schedule name")?;
+            }
+            Some(value) if value.starts_with("--name=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                let name_value = parse_schedule_name(OsStr::new(value))?;
+                set_once(&mut name, name_value, "schedule name")?;
+            }
+            Some("--binary") => {
+                let value = take_value(args, &mut index, "--binary")?;
+                let path = parse_text(value, "--binary")?;
+                set_once(&mut binary, path, "binary path")?;
+            }
+            Some(value) if value.starts_with("--binary=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                let path = parse_text(OsStr::new(value), "--binary")?;
+                set_once(&mut binary, path, "binary path")?;
+            }
+            Some("--output-dir") => {
+                let value = take_value(args, &mut index, "--output-dir")?;
+                set_once(&mut output_dir, PathBuf::from(value), "output directory")?;
+            }
+            Some(value) if value.starts_with("--output-dir=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --output-dir requires a path".to_string());
+                }
+                set_once(&mut output_dir, PathBuf::from(path), "output directory")?;
+            }
+            _ => scan_args.push(arg.clone()),
+        }
+
+        index += 1;
+    }
+
+    let scheduler = scheduler.unwrap_or_else(Scheduler::default_for_platform);
+    match scheduler {
+        Scheduler::Cron => {
+            if interval_seconds.is_some() && cron_expression.is_some() {
+                return Err(
+                    "error: give either --every or --cron for cron, not both".to_string(),
+                );
+            }
+            if let Some(expression) = &cron_expression {
+                let normalized = schedule::validate_cron_expression(expression)
+                    .map_err(|err| format!("error: --cron: {err}"))?;
+                cron_expression = Some(normalized);
+            }
+            if interval_seconds.is_none() && cron_expression.is_none() {
+                return Err("error: cron format requires --every or --cron".to_string());
+            }
+        }
+        _ => {
+            if cron_expression.is_some() {
+                return Err(format!(
+                    "error: --cron is only valid with --format cron (got {scheduler})"
+                ));
+            }
+            if interval_seconds.is_none() {
+                return Err(format!("error: {scheduler} format requires --every INTERVAL"));
+            }
+        }
+    }
+
+    let scan = match parse_scan(&scan_args)? {
+        Command::Scan(scan) => scan,
+        Command::Help => return Ok(Command::Help),
+        _ => unreachable!("parse_scan only returns scan or help"),
+    };
+    if scan.out.is_none() {
+        return Err("error: schedule requires --out <snapshot.db>".to_string());
+    }
+
+    let binary = binary.unwrap_or_else(|| {
+        env::current_exe()
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_string))
+            .unwrap_or_else(|| "diskdelta".to_string())
+    });
+
+    Ok(Command::Schedule(ScheduleCommand {
+        scan,
+        scheduler,
+        interval_seconds,
+        cron_expression,
+        name: name.unwrap_or_else(|| "diskdelta".to_string()),
+        binary,
+        output_dir,
+    }))
+}
+
 fn parse_gen(args: &[OsString]) -> Result<Command, String> {
     let mut root: Option<PathBuf> = None;
     let mut files: Option<u64> = None;
@@ -541,6 +784,35 @@ fn parse_u64(value: &OsStr, flag: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("error: {flag} requires a number"))?;
     text.parse::<u64>()
         .map_err(|_| format!("error: {flag} requires a non-negative integer"))
+}
+
+fn parse_positive_u64(value: &OsStr, flag: &str) -> Result<u64, String> {
+    let parsed = parse_u64(value, flag)?;
+    if parsed == 0 {
+        Err(format!("error: {flag} must be greater than zero"))
+    } else {
+        Ok(parsed)
+    }
+}
+
+fn parse_interval_flag(value: &OsStr, flag: &str) -> Result<u64, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires a duration"))?;
+    schedule::parse_duration(text).map_err(|err| format!("error: {flag}: {err}"))
+}
+
+fn parse_scheduler(value: &OsStr, flag: &str) -> Result<Scheduler, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires cron, systemd, or task-scheduler"))?;
+    Scheduler::parse(text).map_err(|err| format!("error: {flag}: {err}"))
+}
+
+fn parse_schedule_name(value: &OsStr) -> Result<String, String> {
+    let name = parse_text(value, "--name")?;
+    schedule::validate_name(&name).map_err(|err| format!("error: --name: {err}"))?;
+    Ok(name)
 }
 
 fn parse_snapshot_id(value: &OsStr, flag: &str) -> Result<i64, String> {
@@ -807,6 +1079,126 @@ fn run_stale(command: StaleCommand) -> Result<(), String> {
     Ok(())
 }
 
+fn run_watch(command: WatchCommand) -> Result<(), String> {
+    if !command.scan.root.is_dir() {
+        return Err(format!("{} is not a directory", command.scan.root.display()));
+    }
+    let out = command
+        .scan
+        .out
+        .clone()
+        .ok_or_else(|| "watch requires --out <snapshot.db>".to_string())?;
+
+    let mut options = ScanOptions::new(command.scan.root.clone(), out.clone());
+    options.threads = command.scan.threads;
+    options.excludes = command.scan.excludes.clone();
+    options.cross_mounts = command.scan.cross_mounts;
+    if let Some(batch_size) = command.scan.batch_size {
+        options.batch_size = batch_size;
+    }
+
+    let mut run = 0u64;
+    let mut failures = 0u64;
+    loop {
+        run += 1;
+        match &command.runs {
+            Some(total) => eprintln!("watch: scan {run}/{total} starting"),
+            None => eprintln!("watch: scan {run} starting"),
+        }
+        match scanner::scan(&options) {
+            Ok(stats) => {
+                println!("watch: scan {run} complete");
+                print_snapshot_summary(&out, &stats);
+            }
+            Err(err) => {
+                failures += 1;
+                eprintln!("watch: scan {run} failed: {err}");
+            }
+        }
+
+        if let Some(total) = command.runs {
+            if run >= total {
+                break;
+            }
+        }
+        eprintln!(
+            "watch: sleeping {} before the next scan",
+            schedule::format_duration(command.interval_seconds)
+        );
+        thread::sleep(Duration::from_secs(command.interval_seconds));
+    }
+
+    if failures > 0 {
+        Err(format!("{failures} of {run} watch scans failed"))
+    } else {
+        Ok(())
+    }
+}
+
+fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
+    if !command.scan.root.is_dir() {
+        return Err(format!("{} is not a directory", command.scan.root.display()));
+    }
+    let out = command
+        .scan
+        .out
+        .clone()
+        .ok_or_else(|| "schedule requires --out <snapshot.db>".to_string())?;
+
+    let mut args = vec![
+        "scan".to_string(),
+        command.scan.root.to_string_lossy().into_owned(),
+        "--out".to_string(),
+        out.to_string_lossy().into_owned(),
+    ];
+    if let Some(threads) = command.scan.threads {
+        args.push("--threads".to_string());
+        args.push(threads.to_string());
+    }
+    if let Some(batch_size) = command.scan.batch_size {
+        args.push("--batch".to_string());
+        args.push(batch_size.to_string());
+    }
+    for pattern in &command.scan.excludes {
+        args.push("--exclude".to_string());
+        args.push(pattern.clone());
+    }
+    if command.scan.cross_mounts {
+        args.push("--cross-mounts".to_string());
+    }
+
+    let spec = ScheduleSpec {
+        name: command.name,
+        binary: command.binary,
+        args,
+        description: format!("DiskDelta snapshot of {}", command.scan.root.display()),
+        interval_seconds: command.interval_seconds,
+        cron_expression: command.cron_expression,
+    };
+    let files = schedule::generate(command.scheduler, &spec).map_err(|err| err.to_string())?;
+
+    match &command.output_dir {
+        Some(directory) => {
+            let paths = schedule::write_files(directory, &files)
+                .map_err(|err| format!("{}: {err}", directory.display()))?;
+            for path in paths {
+                println!("wrote {}", path.display());
+            }
+        }
+        None if files.len() == 1 => print!("{}", files[0].contents),
+        None => {
+            for (index, file) in files.iter().enumerate() {
+                if index > 0 {
+                    println!();
+                }
+                println!("# ===== {} =====", file.filename);
+                print!("{}", file.contents);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_gen(command: GenCommand) -> Result<(), String> {
     let stats = synth::generate(&command.options).map_err(|err| err.to_string())?;
     println!(
@@ -1024,6 +1416,138 @@ mod tests {
     fn stale_requires_one_database() {
         assert!(parse_command(&os(&["stale"])).is_err());
         assert!(parse_command(&os(&["stale", "a.db", "b.db"])).is_err());
+    }
+
+    #[test]
+    fn watch_parses_interval_runs_and_scan_options() {
+        let command = parse_command(&os(&[
+            "watch",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--every=1h30m",
+            "--runs",
+            "3",
+            "--exclude",
+            "*.tmp",
+            "--threads",
+            "2",
+        ]))
+        .unwrap();
+        match command {
+            Command::Watch(watch) => {
+                assert_eq!(watch.scan.root, PathBuf::from("/tmp"));
+                assert_eq!(watch.scan.out, Some(PathBuf::from("snap.db")));
+                assert_eq!(watch.scan.threads, Some(2));
+                assert_eq!(watch.scan.excludes, vec!["*.tmp"]);
+                assert_eq!(watch.interval_seconds, 5_400);
+                assert_eq!(watch.runs, Some(3));
+            }
+            _ => panic!("expected watch"),
+        }
+
+        assert!(parse_command(&os(&["watch", "/tmp", "--out", "snap.db"])).is_err());
+        assert!(parse_command(&os(&["watch", "/tmp", "--every", "1h"])).is_err());
+        assert!(parse_command(&os(&["watch", "/tmp", "--out", "snap.db", "--every", "0s"])).is_err());
+    }
+
+    #[test]
+    fn schedule_parses_formats_and_requires_cron_or_interval() {
+        let command = parse_command(&os(&[
+            "schedule",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--every",
+            "1h",
+            "--format",
+            "task-scheduler",
+            "--name",
+            "myscan",
+            "--binary",
+            "/opt/diskdelta",
+            "--output-dir",
+            "out",
+            "--cross-mounts",
+        ]))
+        .unwrap();
+        match command {
+            Command::Schedule(schedule) => {
+                assert_eq!(schedule.scan.root, PathBuf::from("/tmp"));
+                assert_eq!(schedule.scan.out, Some(PathBuf::from("snap.db")));
+                assert!(schedule.scan.cross_mounts);
+                assert_eq!(schedule.scheduler, Scheduler::TaskScheduler);
+                assert_eq!(schedule.interval_seconds, Some(3_600));
+                assert_eq!(schedule.name, "myscan");
+                assert_eq!(schedule.binary, "/opt/diskdelta");
+                assert_eq!(schedule.output_dir, Some(PathBuf::from("out")));
+            }
+            _ => panic!("expected schedule"),
+        }
+
+        // systemd/task scheduler need an interval; cron accepts an expression.
+        assert!(parse_command(&os(&[
+            "schedule",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--format",
+            "systemd"
+        ]))
+        .is_err());
+        assert!(parse_command(&os(&[
+            "schedule",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--format",
+            "systemd",
+            "--cron",
+            "0 2 * * *"
+        ]))
+        .is_err());
+        assert!(parse_command(&os(&[
+            "schedule",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--format",
+            "cron",
+            "--every",
+            "1h",
+            "--cron",
+            "0 2 * * *"
+        ]))
+        .is_err());
+        let command = parse_command(&os(&[
+            "schedule",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--format",
+            "cron",
+            "--cron",
+            "0 2 * * *"
+        ]))
+        .unwrap();
+        match command {
+            Command::Schedule(schedule) => {
+                assert_eq!(schedule.cron_expression.as_deref(), Some("0 2 * * *"));
+                assert_eq!(schedule.interval_seconds, None);
+            }
+            _ => panic!("expected schedule"),
+        }
+        assert!(parse_command(&os(&[
+            "schedule",
+            "/tmp",
+            "--out",
+            "snap.db",
+            "--every",
+            "1h",
+            "--name",
+            "../bad"
+        ]))
+        .is_err());
     }
 
     #[test]
