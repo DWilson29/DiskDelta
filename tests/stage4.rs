@@ -81,8 +81,9 @@ fn schedule_emits_systemd_service_and_timer() {
     assert!(stdout.contains("OnUnitActiveSec=21600s"), "{stdout}");
     assert!(stdout.contains("Unit=diskdelta-test.service"), "{stdout}");
     assert!(stdout.contains("WantedBy=timers.target"), "{stdout}");
-    // Root with a space is quoted in ExecStart.
-    let root_text = root.to_string_lossy();
+    // Root with a space is quoted in ExecStart, and backslashes (the path
+    // separator on Windows) are escaped because systemd treats them specially.
+    let root_text = root.to_string_lossy().replace('\\', "\\\\");
     assert!(stdout.contains(&format!("\"{root_text}\"")), "{stdout}");
 }
 
