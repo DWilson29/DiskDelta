@@ -284,13 +284,30 @@ fn baseline_flags_growth_above_rolling_average_for_directories_and_owners() {
     assert!(stdout.contains("above baseline: 0"), "{stdout}");
     assert!(!stdout.contains("ABOVE"), "{stdout}");
 
-    // Owner grouping applies the team map and reports the same spike.
+    // Owner grouping applies the team map and reports the same spike. Unix
+    // scans record a UID while Windows scans record a SID, so key the map by
+    // the identity the platform actually stored.
     let team_map = temp.path().join("teams.conf");
     #[cfg(unix)]
-    let uid = unsafe { libc::geteuid() };
-    #[cfg(not(unix))]
-    let uid = 0;
-    fs::write(&team_map, format!("uid:{uid} = Finance\n")).unwrap();
+    let owner_key = format!("uid:{}", unsafe { libc::geteuid() });
+    #[cfg(windows)]
+    let owner_key = {
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        let sid: String = connection
+            .query_row(
+                "SELECT sid FROM entry
+                  WHERE path = 'data/growing.bin' AND sid IS NOT NULL
+                  ORDER BY snapshot_id DESC
+                  LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        format!("sid:{sid}")
+    };
+    #[cfg(not(any(unix, windows)))]
+    let owner_key = "uid:0".to_string();
+    fs::write(&team_map, format!("{owner_key} = Finance\n")).unwrap();
     let output = Command::new(binary())
         .arg("baseline")
         .arg(&db)
