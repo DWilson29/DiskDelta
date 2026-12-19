@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use diskdelta::alerts::{self, AlertOptions};
 use diskdelta::baseline::{self, BaselineOptions, GroupBy, DEFAULT_MULTIPLIER, DEFAULT_TOP, DEFAULT_WINDOW};
 use diskdelta::owners::{LdapConfig, OwnerCache, TeamMap};
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
@@ -44,6 +45,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Diff(command) => run_diff(command),
         Command::Stale(command) => run_stale(command),
         Command::Baseline(command) => run_baseline(command),
+        Command::Alert(command) => run_alert(command),
         Command::Watch(command) => run_watch(command),
         Command::Schedule(command) => run_schedule(command),
         Command::Gen(command) => run_gen(command),
@@ -62,8 +64,20 @@ fn usage() -> &'static str {
                     [--window N] [--multiplier X] [--min-growth BYTES]
                     [--top N] [--csv]
                     [--team-map FILE] [--ldap-uri URI --ldap-base DN]
+                    [--webhook URL] [--slack-webhook URL]
+                    [--email-webhook URL --email-to ADDR]...
+  diskdelta alert <snapshot.db> [--id N] [--group-by dir|owner]
+                 [--window N] [--multiplier X] [--min-growth BYTES]
+                 [--team-map FILE] [--ldap-uri URI --ldap-base DN]
+                 [--webhook URL] [--slack-webhook URL]
+                 [--email-webhook URL --email-to ADDR]...
   diskdelta watch <path> --out <snapshot.db> --every INTERVAL [--runs N]
                   [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
+                  [--group-by dir|owner] [--window N] [--multiplier X]
+                  [--min-growth BYTES] [--team-map FILE]
+                  [--ldap-uri URI --ldap-base DN]
+                  [--webhook URL] [--slack-webhook URL]
+                  [--email-webhook URL --email-to ADDR]...
   diskdelta schedule <path> --out <snapshot.db>
                   [--every INTERVAL | --cron EXPR]
                   [--format cron|systemd|task-scheduler] [--name NAME]
@@ -93,10 +107,19 @@ Each interval's growth is normalized to bytes per day; a group is marked ABOVE
 when its latest growth exceeds the historical mean multiplied by --multiplier
 (default 2.0) and exceeds --min-growth (default 0). --top 0 means no limit.
 
+--webhook POSTs a JSON alert containing the above-baseline groups to URL.
+--slack-webhook sends a Slack incoming-webhook {"text": ...} payload, and
+--email-webhook with --email-to sends a relay-webhook email payload. Slack and
+email are thin wrappers over the webhook transport; https URLs use curl (set
+DISKDELTA_CURL to override it). baseline only delivers when at least one group
+is above baseline; alert delivers without printing the full baseline table.
+
 watch scans immediately and then repeats every INTERVAL while the process runs,
 appending a snapshot each time. INTERVAL accepts s, m, h, d, and w units (for
 example 30m, 24h, or 1h30m). --runs N stops after N scans (default: unlimited);
-scan errors are logged and retried on the next interval.
+scan errors are logged and retried on the next interval. When a webhook is
+configured, watch evaluates the baseline after each scan and alerts once at
+least three snapshots exist and a group is above baseline.
 
 schedule writes ready-to-install scheduler configuration for the same scan job
 instead of running a long-lived process. --format defaults to systemd on Linux,
@@ -122,6 +145,7 @@ enum Command {
     Diff(DiffCommand),
     Stale(StaleCommand),
     Baseline(BaselineCommand),
+    Alert(AlertCommand),
     Watch(WatchCommand),
     Schedule(ScheduleCommand),
     Gen(GenCommand),
@@ -171,12 +195,34 @@ struct BaselineCommand {
     team_map: Option<PathBuf>,
     ldap_uri: Option<String>,
     ldap_base: Option<String>,
+    alerts: AlertOptions,
+}
+
+struct AlertCommand {
+    db: PathBuf,
+    id: Option<i64>,
+    group_by: GroupBy,
+    window: usize,
+    multiplier: f64,
+    min_growth_bytes: u64,
+    team_map: Option<PathBuf>,
+    ldap_uri: Option<String>,
+    ldap_base: Option<String>,
+    alerts: AlertOptions,
 }
 
 struct WatchCommand {
     scan: ScanCommand,
     interval_seconds: u64,
     runs: Option<u64>,
+    group_by: GroupBy,
+    window: usize,
+    multiplier: f64,
+    min_growth_bytes: u64,
+    team_map: Option<PathBuf>,
+    ldap_uri: Option<String>,
+    ldap_base: Option<String>,
+    alerts: AlertOptions,
 }
 
 struct ScheduleCommand {
@@ -205,6 +251,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         "diff" => parse_diff(&args[1..]),
         "stale" => parse_stale(&args[1..]),
         "baseline" => parse_baseline(&args[1..]),
+        "alert" | "alerts" => parse_alert(&args[1..]),
         "watch" => parse_watch(&args[1..]),
         "schedule" => parse_schedule(&args[1..]),
         "gen" | "generate" => parse_gen(&args[1..]),
@@ -511,11 +558,17 @@ fn parse_baseline(args: &[OsString]) -> Result<Command, String> {
     let mut team_map: Option<PathBuf> = None;
     let mut ldap_uri: Option<String> = None;
     let mut ldap_base: Option<String> = None;
+    let mut alerts = AlertOptions::default();
     let mut index = 0;
 
     while index < args.len() {
         let arg = &args[index];
         let text = arg.to_str();
+
+        if parse_alert_flag(args, &mut index, text, &mut alerts)? {
+            index += 1;
+            continue;
+        }
 
         match text {
             Some("-h") | Some("--help") => return Ok(Command::Help),
@@ -660,6 +713,7 @@ fn parse_baseline(args: &[OsString]) -> Result<Command, String> {
             "error: --ldap-uri and --ldap-base must be given together".to_string(),
         );
     }
+    alerts.validate().map_err(|err| format!("error: {err}"))?;
 
     Ok(Command::Baseline(BaselineCommand {
         db,
@@ -673,18 +727,334 @@ fn parse_baseline(args: &[OsString]) -> Result<Command, String> {
         team_map,
         ldap_uri,
         ldap_base,
+        alerts,
     }))
+}
+
+fn parse_alert(args: &[OsString]) -> Result<Command, String> {
+    let mut db: Option<PathBuf> = None;
+    let mut id: Option<i64> = None;
+    let mut group_by: Option<GroupBy> = None;
+    let mut window: Option<usize> = None;
+    let mut multiplier: Option<f64> = None;
+    let mut min_growth_bytes: Option<u64> = None;
+    let mut team_map: Option<PathBuf> = None;
+    let mut ldap_uri: Option<String> = None;
+    let mut ldap_base: Option<String> = None;
+    let mut alerts = AlertOptions::default();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        if parse_alert_flag(args, &mut index, text, &mut alerts)? {
+            index += 1;
+            continue;
+        }
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--id") => {
+                let value = take_value(args, &mut index, "--id")?;
+                set_once(&mut id, parse_snapshot_id(value, "--id")?, "snapshot id")?;
+            }
+            Some(value) if value.starts_with("--id=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut id,
+                    parse_snapshot_id(OsStr::new(value), "--id")?,
+                    "snapshot id",
+                )?;
+            }
+            Some("--group-by") | Some("--by") => {
+                let flag = if text == Some("--by") {
+                    "--by"
+                } else {
+                    "--group-by"
+                };
+                let value = take_value(args, &mut index, flag)?;
+                set_once(&mut group_by, parse_group_by(value, flag)?, "grouping")?;
+            }
+            Some(value) if value.starts_with("--group-by=") || value.starts_with("--by=") => {
+                let flag = if value.starts_with("--by=") {
+                    "--by"
+                } else {
+                    "--group-by"
+                };
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut group_by,
+                    parse_group_by(OsStr::new(value), flag)?,
+                    "grouping",
+                )?;
+            }
+            Some("--window") => {
+                let value = take_value(args, &mut index, "--window")?;
+                set_once(&mut window, parse_window(value)?, "window")?;
+            }
+            Some(value) if value.starts_with("--window=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(&mut window, parse_window(OsStr::new(value))?, "window")?;
+            }
+            Some("--multiplier") => {
+                let value = take_value(args, &mut index, "--multiplier")?;
+                set_once(
+                    &mut multiplier,
+                    parse_multiplier(value, "--multiplier")?,
+                    "multiplier",
+                )?;
+            }
+            Some(value) if value.starts_with("--multiplier=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut multiplier,
+                    parse_multiplier(OsStr::new(value), "--multiplier")?,
+                    "multiplier",
+                )?;
+            }
+            Some("--min-growth") => {
+                let value = take_value(args, &mut index, "--min-growth")?;
+                set_once(
+                    &mut min_growth_bytes,
+                    parse_count(value, "--min-growth")?,
+                    "minimum growth",
+                )?;
+            }
+            Some(value) if value.starts_with("--min-growth=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut min_growth_bytes,
+                    parse_count(OsStr::new(value), "--min-growth")?,
+                    "minimum growth",
+                )?;
+            }
+            Some("--team-map") => {
+                let value = take_value(args, &mut index, "--team-map")?;
+                set_once(&mut team_map, PathBuf::from(value), "team map")?;
+            }
+            Some(value) if value.starts_with("--team-map=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --team-map requires a path".to_string());
+                }
+                set_once(&mut team_map, PathBuf::from(path), "team map")?;
+            }
+            Some("--ldap-uri") => {
+                let value = take_value(args, &mut index, "--ldap-uri")?;
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(value, "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-uri=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(OsStr::new(text), "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some("--ldap-base") => {
+                let value = take_value(args, &mut index, "--ldap-base")?;
+                set_once(
+                    &mut ldap_base,
+                    parse_text(value, "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-base=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_base,
+                    parse_text(OsStr::new(text), "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => set_once(&mut db, PathBuf::from(arg), "snapshot database")?,
+        }
+
+        index += 1;
+    }
+
+    let db = db.ok_or_else(|| "error: alert requires a snapshot database".to_string())?;
+    if ldap_uri.is_some() != ldap_base.is_some() {
+        return Err(
+            "error: --ldap-uri and --ldap-base must be given together".to_string(),
+        );
+    }
+    alerts.validate().map_err(|err| format!("error: {err}"))?;
+    if !alerts.is_configured() {
+        return Err(
+            "error: alert requires --webhook, --slack-webhook, or --email-webhook".to_string(),
+        );
+    }
+
+    Ok(Command::Alert(AlertCommand {
+        db,
+        id,
+        group_by: group_by.unwrap_or(GroupBy::Directory),
+        window: window.unwrap_or(DEFAULT_WINDOW),
+        multiplier: multiplier.unwrap_or(DEFAULT_MULTIPLIER),
+        min_growth_bytes: min_growth_bytes.unwrap_or(0),
+        team_map,
+        ldap_uri,
+        ldap_base,
+        alerts,
+    }))
+}
+
+/// Parse the alert destination flags shared by `baseline`, `alert`, and
+/// `watch`. Returns `true` when the current argument was consumed.
+fn parse_alert_flag(
+    args: &[OsString],
+    index: &mut usize,
+    text: Option<&str>,
+    alerts: &mut AlertOptions,
+) -> Result<bool, String> {
+    match text {
+        Some("--webhook") => {
+            let value = take_value(args, index, "--webhook")?;
+            set_once(
+                &mut alerts.webhook,
+                parse_text(value, "--webhook")?,
+                "webhook",
+            )?;
+            Ok(true)
+        }
+        Some(value) if value.starts_with("--webhook=") => {
+            let value = value.splitn(2, '=').nth(1).unwrap_or("");
+            set_once(
+                &mut alerts.webhook,
+                parse_text(OsStr::new(value), "--webhook")?,
+                "webhook",
+            )?;
+            Ok(true)
+        }
+        Some("--slack-webhook") | Some("--slack") => {
+            let flag = if text == Some("--slack") {
+                "--slack"
+            } else {
+                "--slack-webhook"
+            };
+            let value = take_value(args, index, flag)?;
+            set_once(
+                &mut alerts.slack_webhook,
+                parse_text(value, flag)?,
+                "Slack webhook",
+            )?;
+            Ok(true)
+        }
+        Some(value) if value.starts_with("--slack-webhook=") || value.starts_with("--slack=") => {
+            let flag = if value.starts_with("--slack=") {
+                "--slack"
+            } else {
+                "--slack-webhook"
+            };
+            let value = value.splitn(2, '=').nth(1).unwrap_or("");
+            set_once(
+                &mut alerts.slack_webhook,
+                parse_text(OsStr::new(value), flag)?,
+                "Slack webhook",
+            )?;
+            Ok(true)
+        }
+        Some("--email-webhook") => {
+            let value = take_value(args, index, "--email-webhook")?;
+            set_once(
+                &mut alerts.email_webhook,
+                parse_text(value, "--email-webhook")?,
+                "email webhook",
+            )?;
+            Ok(true)
+        }
+        Some(value) if value.starts_with("--email-webhook=") => {
+            let value = value.splitn(2, '=').nth(1).unwrap_or("");
+            set_once(
+                &mut alerts.email_webhook,
+                parse_text(OsStr::new(value), "--email-webhook")?,
+                "email webhook",
+            )?;
+            Ok(true)
+        }
+        Some("--email-to") | Some("--email") => {
+            let flag = if text == Some("--email") {
+                "--email"
+            } else {
+                "--email-to"
+            };
+            let value = take_value(args, index, flag)?;
+            parse_email_recipients(value, flag, &mut alerts.email_to)?;
+            Ok(true)
+        }
+        Some(value) if value.starts_with("--email-to=") || value.starts_with("--email=") => {
+            let flag = if value.starts_with("--email=") {
+                "--email"
+            } else {
+                "--email-to"
+            };
+            let value = value.splitn(2, '=').nth(1).unwrap_or("");
+            parse_email_recipients(OsStr::new(value), flag, &mut alerts.email_to)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn parse_email_recipients(
+    value: &OsStr,
+    flag: &str,
+    recipients: &mut Vec<String>,
+) -> Result<(), String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("error: {flag} requires valid UTF-8"))?;
+    let mut added = 0;
+    for part in text.split(',') {
+        let recipient = part.trim();
+        if recipient.is_empty() {
+            continue;
+        }
+        if !recipient.contains('@') {
+            return Err(format!(
+                "error: {flag} requires an email address (got '{recipient}')"
+            ));
+        }
+        recipients.push(recipient.to_string());
+        added += 1;
+    }
+    if added == 0 {
+        return Err(format!("error: {flag} requires an email address"));
+    }
+    Ok(())
 }
 
 fn parse_watch(args: &[OsString]) -> Result<Command, String> {
     let mut interval_seconds: Option<u64> = None;
     let mut runs: Option<u64> = None;
+    let mut group_by: Option<GroupBy> = None;
+    let mut window: Option<usize> = None;
+    let mut multiplier: Option<f64> = None;
+    let mut min_growth_bytes: Option<u64> = None;
+    let mut team_map: Option<PathBuf> = None;
+    let mut ldap_uri: Option<String> = None;
+    let mut ldap_base: Option<String> = None;
+    let mut alerts = AlertOptions::default();
     let mut scan_args: Vec<OsString> = Vec::new();
     let mut index = 0;
 
     while index < args.len() {
         let arg = &args[index];
         let text = arg.to_str();
+
+        if parse_alert_flag(args, &mut index, text, &mut alerts)? {
+            index += 1;
+            continue;
+        }
 
         match text {
             Some("-h") | Some("--help") => return Ok(Command::Help),
@@ -710,6 +1080,111 @@ fn parse_watch(args: &[OsString]) -> Result<Command, String> {
                 let value = value.splitn(2, '=').nth(1).unwrap_or("");
                 runs = Some(parse_positive_u64(OsStr::new(value), "--runs")?);
             }
+            Some("--group-by") | Some("--by") => {
+                let flag = if text == Some("--by") {
+                    "--by"
+                } else {
+                    "--group-by"
+                };
+                let value = take_value(args, &mut index, flag)?;
+                set_once(&mut group_by, parse_group_by(value, flag)?, "grouping")?;
+            }
+            Some(value) if value.starts_with("--group-by=") || value.starts_with("--by=") => {
+                let flag = if value.starts_with("--by=") {
+                    "--by"
+                } else {
+                    "--group-by"
+                };
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut group_by,
+                    parse_group_by(OsStr::new(value), flag)?,
+                    "grouping",
+                )?;
+            }
+            Some("--window") => {
+                let value = take_value(args, &mut index, "--window")?;
+                set_once(&mut window, parse_window(value)?, "window")?;
+            }
+            Some(value) if value.starts_with("--window=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(&mut window, parse_window(OsStr::new(value))?, "window")?;
+            }
+            Some("--multiplier") => {
+                let value = take_value(args, &mut index, "--multiplier")?;
+                set_once(
+                    &mut multiplier,
+                    parse_multiplier(value, "--multiplier")?,
+                    "multiplier",
+                )?;
+            }
+            Some(value) if value.starts_with("--multiplier=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut multiplier,
+                    parse_multiplier(OsStr::new(value), "--multiplier")?,
+                    "multiplier",
+                )?;
+            }
+            Some("--min-growth") => {
+                let value = take_value(args, &mut index, "--min-growth")?;
+                set_once(
+                    &mut min_growth_bytes,
+                    parse_count(value, "--min-growth")?,
+                    "minimum growth",
+                )?;
+            }
+            Some(value) if value.starts_with("--min-growth=") => {
+                let value = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut min_growth_bytes,
+                    parse_count(OsStr::new(value), "--min-growth")?,
+                    "minimum growth",
+                )?;
+            }
+            Some("--team-map") => {
+                let value = take_value(args, &mut index, "--team-map")?;
+                set_once(&mut team_map, PathBuf::from(value), "team map")?;
+            }
+            Some(value) if value.starts_with("--team-map=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --team-map requires a path".to_string());
+                }
+                set_once(&mut team_map, PathBuf::from(path), "team map")?;
+            }
+            Some("--ldap-uri") => {
+                let value = take_value(args, &mut index, "--ldap-uri")?;
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(value, "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-uri=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_uri,
+                    parse_text(OsStr::new(text), "--ldap-uri")?,
+                    "LDAP URI",
+                )?;
+            }
+            Some("--ldap-base") => {
+                let value = take_value(args, &mut index, "--ldap-base")?;
+                set_once(
+                    &mut ldap_base,
+                    parse_text(value, "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
+            Some(value) if value.starts_with("--ldap-base=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut ldap_base,
+                    parse_text(OsStr::new(text), "--ldap-base")?,
+                    "LDAP base DN",
+                )?;
+            }
             _ => scan_args.push(arg.clone()),
         }
 
@@ -718,6 +1193,12 @@ fn parse_watch(args: &[OsString]) -> Result<Command, String> {
 
     let interval_seconds =
         interval_seconds.ok_or_else(|| "error: watch requires --every INTERVAL".to_string())?;
+    if ldap_uri.is_some() != ldap_base.is_some() {
+        return Err(
+            "error: --ldap-uri and --ldap-base must be given together".to_string(),
+        );
+    }
+    alerts.validate().map_err(|err| format!("error: {err}"))?;
     let scan = match parse_scan(&scan_args)? {
         Command::Scan(scan) => scan,
         Command::Help => return Ok(Command::Help),
@@ -731,6 +1212,14 @@ fn parse_watch(args: &[OsString]) -> Result<Command, String> {
         scan,
         interval_seconds,
         runs,
+        group_by: group_by.unwrap_or(GroupBy::Directory),
+        window: window.unwrap_or(DEFAULT_WINDOW),
+        multiplier: multiplier.unwrap_or(DEFAULT_MULTIPLIER),
+        min_growth_bytes: min_growth_bytes.unwrap_or(0),
+        team_map,
+        ldap_uri,
+        ldap_base,
+        alerts,
     }))
 }
 
@@ -1315,6 +1804,22 @@ fn run_stale(command: StaleCommand) -> Result<(), String> {
     Ok(())
 }
 
+fn build_owner_cache(
+    team_map: &Option<PathBuf>,
+    ldap_uri: &Option<String>,
+    ldap_base: &Option<String>,
+) -> Result<OwnerCache, String> {
+    let mut owners = OwnerCache::new();
+    if let Some(path) = team_map {
+        let team_map = TeamMap::load(path).map_err(|e| e.to_string())?;
+        owners.set_team_map(team_map);
+    }
+    if let (Some(uri), Some(base)) = (ldap_uri, ldap_base) {
+        owners.set_ldap(LdapConfig::new(uri.clone(), base.clone()));
+    }
+    Ok(owners)
+}
+
 fn run_baseline(command: BaselineCommand) -> Result<(), String> {
     let connection = store::open_read(&command.db)
         .map_err(|err| format!("{}: {err}", command.db.display()))?;
@@ -1325,15 +1830,7 @@ fn run_baseline(command: BaselineCommand) -> Result<(), String> {
         min_growth_bytes: command.min_growth_bytes,
     };
 
-    let mut owners = OwnerCache::new();
-    if let Some(path) = &command.team_map {
-        let team_map = TeamMap::load(path).map_err(|e| e.to_string())?;
-        owners.set_team_map(team_map);
-    }
-    if let (Some(uri), Some(base)) = (&command.ldap_uri, &command.ldap_base) {
-        owners.set_ldap(LdapConfig::new(uri.clone(), base.clone()));
-    }
-
+    let mut owners = build_owner_cache(&command.team_map, &command.ldap_uri, &command.ldap_base)?;
     let report = baseline::compute_with_cache(&connection, command.id, &options, &mut owners)
         .map_err(|e| e.to_string())?;
 
@@ -1342,7 +1839,68 @@ fn run_baseline(command: BaselineCommand) -> Result<(), String> {
     } else {
         print!("{}", baseline::render_terminal(&report, command.top));
     }
+
+    if command.alerts.is_configured() {
+        if report.above_baseline() == 0 {
+            eprintln!("alert: no groups above baseline; nothing sent");
+        } else {
+            let summary = alerts::deliver(&report, &command.alerts)
+                .map_err(|err| err.to_string())?;
+            eprintln!(
+                "alert: sent {} above-baseline group(s) to {}",
+                summary.groups,
+                summary.destinations.join(", ")
+            );
+        }
+    }
     Ok(())
+}
+
+fn run_alert(command: AlertCommand) -> Result<(), String> {
+    let connection = store::open_read(&command.db)
+        .map_err(|err| format!("{}: {err}", command.db.display()))?;
+    let options = BaselineOptions {
+        group_by: command.group_by,
+        window: command.window,
+        multiplier: command.multiplier,
+        min_growth_bytes: command.min_growth_bytes,
+    };
+    let mut owners = build_owner_cache(&command.team_map, &command.ldap_uri, &command.ldap_base)?;
+    let report = baseline::compute_with_cache(&connection, command.id, &options, &mut owners)
+        .map_err(|e| e.to_string())?;
+
+    if report.above_baseline() == 0 {
+        println!("alert: no groups above baseline; nothing sent");
+        return Ok(());
+    }
+    let summary = alerts::deliver(&report, &command.alerts).map_err(|err| err.to_string())?;
+    println!(
+        "alert: sent {} above-baseline group(s) to {}",
+        summary.groups,
+        summary.destinations.join(", ")
+    );
+    Ok(())
+}
+
+fn evaluate_watch_alert(
+    out: &std::path::Path,
+    options: &BaselineOptions,
+    alerts: &AlertOptions,
+    owners: &mut OwnerCache,
+) -> Result<Option<alerts::DeliverySummary>, String> {
+    let connection = store::open_read(out)
+        .map_err(|err| format!("{}: {err}", out.display()))?;
+    let report = match baseline::compute_with_cache(&connection, None, options, owners) {
+        Ok(report) => report,
+        Err(err) if err.to_string().contains("requires at least 3 snapshots") => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    if report.above_baseline() == 0 {
+        return Ok(None);
+    }
+    alerts::deliver(&report, alerts)
+        .map(Some)
+        .map_err(|err| err.to_string())
 }
 
 fn run_watch(command: WatchCommand) -> Result<(), String> {
@@ -1363,8 +1921,28 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
         options.batch_size = batch_size;
     }
 
+    let alert_options = AlertOptions {
+        webhook: command.alerts.webhook.clone(),
+        slack_webhook: command.alerts.slack_webhook.clone(),
+        email_webhook: command.alerts.email_webhook.clone(),
+        email_to: command.alerts.email_to.clone(),
+        timeout_seconds: command.alerts.timeout_seconds,
+    };
+    let baseline_options = BaselineOptions {
+        group_by: command.group_by,
+        window: command.window,
+        multiplier: command.multiplier,
+        min_growth_bytes: command.min_growth_bytes,
+    };
+    let mut alert_owners = if alert_options.is_configured() {
+        build_owner_cache(&command.team_map, &command.ldap_uri, &command.ldap_base)?
+    } else {
+        OwnerCache::new()
+    };
+
     let mut run = 0u64;
     let mut failures = 0u64;
+    let mut alert_failures = 0u64;
     loop {
         run += 1;
         match &command.runs {
@@ -1375,6 +1953,25 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
             Ok(stats) => {
                 println!("watch: scan {run} complete");
                 print_snapshot_summary(&out, &stats);
+                if alert_options.is_configured() {
+                    match evaluate_watch_alert(
+                        &out,
+                        &baseline_options,
+                        &alert_options,
+                        &mut alert_owners,
+                    ) {
+                        Ok(Some(summary)) => eprintln!(
+                            "watch: alert sent for {} above-baseline group(s) to {}",
+                            summary.groups,
+                            summary.destinations.join(", ")
+                        ),
+                        Ok(None) => {}
+                        Err(err) => {
+                            alert_failures += 1;
+                            eprintln!("watch: scan {run} alert failed: {err}");
+                        }
+                    }
+                }
             }
             Err(err) => {
                 failures += 1;
@@ -1394,8 +1991,14 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
         thread::sleep(Duration::from_secs(command.interval_seconds));
     }
 
-    if failures > 0 {
+    if failures > 0 && alert_failures > 0 {
+        Err(format!(
+            "{failures} of {run} watch scans failed; {alert_failures} alert deliveries failed"
+        ))
+    } else if failures > 0 {
         Err(format!("{failures} of {run} watch scans failed"))
+    } else if alert_failures > 0 {
+        Err(format!("{alert_failures} alert deliveries failed"))
     } else {
         Ok(())
     }
@@ -1758,6 +2361,97 @@ mod tests {
     }
 
     #[test]
+    fn alert_and_baseline_parse_delivery_options_and_require_destinations() {
+        let command = parse_command(&os(&[
+            "alert",
+            "snap.db",
+            "--webhook",
+            "http://example.com/hook",
+            "--slack=https://hooks.example.com/slack",
+            "--email-webhook",
+            "https://relay.example.com/mail",
+            "--email-to",
+            "ops@example.com,oncall@example.com",
+            "--email",
+            "lead@example.com",
+            "--group-by",
+            "owner",
+            "--min-growth",
+            "10M",
+        ]))
+        .unwrap();
+        match command {
+            Command::Alert(alert) => {
+                assert_eq!(alert.db, PathBuf::from("snap.db"));
+                assert_eq!(alert.group_by, GroupBy::Owner);
+                assert_eq!(alert.min_growth_bytes, 10_000_000);
+                assert_eq!(
+                    alert.alerts.webhook.as_deref(),
+                    Some("http://example.com/hook")
+                );
+                assert_eq!(
+                    alert.alerts.slack_webhook.as_deref(),
+                    Some("https://hooks.example.com/slack")
+                );
+                assert_eq!(
+                    alert.alerts.email_webhook.as_deref(),
+                    Some("https://relay.example.com/mail")
+                );
+                assert_eq!(
+                    alert.alerts.email_to,
+                    vec![
+                        "ops@example.com".to_string(),
+                        "oncall@example.com".to_string(),
+                        "lead@example.com".to_string()
+                    ]
+                );
+            }
+            _ => panic!("expected alert"),
+        }
+
+        assert!(parse_command(&os(&["alert", "snap.db"])).is_err());
+        assert!(parse_command(&os(&[
+            "alert",
+            "snap.db",
+            "--email-to",
+            "ops@example.com"
+        ]))
+        .is_err());
+        assert!(parse_command(&os(&[
+            "alert",
+            "snap.db",
+            "--email-webhook",
+            "https://relay.example.com/mail"
+        ]))
+        .is_err());
+        assert!(parse_command(&os(&[
+            "alert",
+            "snap.db",
+            "--webhook",
+            "ftp://example.com/hook"
+        ]))
+        .is_err());
+
+        let command = parse_command(&os(&[
+            "baseline",
+            "snap.db",
+            "--webhook",
+            "http://example.com/hook",
+        ]))
+        .unwrap();
+        match command {
+            Command::Baseline(baseline) => {
+                assert!(baseline.alerts.is_configured());
+                assert_eq!(
+                    baseline.alerts.webhook.as_deref(),
+                    Some("http://example.com/hook")
+                );
+            }
+            _ => panic!("expected baseline"),
+        }
+    }
+
+    #[test]
     fn watch_parses_interval_runs_and_scan_options() {
         let command = parse_command(&os(&[
             "watch",
@@ -1771,6 +2465,16 @@ mod tests {
             "*.tmp",
             "--threads",
             "2",
+            "--group-by",
+            "owner",
+            "--window",
+            "3",
+            "--multiplier",
+            "3",
+            "--min-growth",
+            "1M",
+            "--webhook",
+            "http://example.com/hook",
         ]))
         .unwrap();
         match command {
@@ -1781,6 +2485,14 @@ mod tests {
                 assert_eq!(watch.scan.excludes, vec!["*.tmp"]);
                 assert_eq!(watch.interval_seconds, 5_400);
                 assert_eq!(watch.runs, Some(3));
+                assert_eq!(watch.group_by, GroupBy::Owner);
+                assert_eq!(watch.window, 3);
+                assert_eq!(watch.multiplier, 3.0);
+                assert_eq!(watch.min_growth_bytes, 1_000_000);
+                assert_eq!(
+                    watch.alerts.webhook.as_deref(),
+                    Some("http://example.com/hook")
+                );
             }
             _ => panic!("expected watch"),
         }

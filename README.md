@@ -21,7 +21,8 @@ The 10M-tree validation has not been run.
 interval in the foreground, and `schedule` generates ready-to-install cron, systemd timer, or
 Windows Task Scheduler configuration from the same scan job. Baselines are implemented with a
 configurable rolling-average growth-rate model per directory or owner and a minimum-absolute-growth
-guard. Alerts and retention are still to come.
+guard. Alerts are implemented for generic JSON webhooks, Slack incoming webhooks, and an email
+relay webhook, delivered from `baseline`, `alert`, or `watch`. Snapshot retention is still to come.
 
 ## Build
 
@@ -320,12 +321,58 @@ Options:
 | `--csv` | Emit CSV instead of the terminal table |
 | `--team-map <file>` | Map accounts, UIDs, GIDs, or SIDs to teams for owner labels |
 | `--ldap-uri <uri>`, `--ldap-base <dn>` | Optional `ldapsearch` fallback for owner names (given together) |
+| `--webhook <url>` | POST a JSON alert containing the above-baseline groups |
+| `--slack-webhook <url>`, `--slack <url>` | POST a Slack incoming-webhook `{"text": ...}` payload |
+| `--email-webhook <url>`, `--email-to <addr>` | POST an email relay payload to an email webhook (given together; `--email-to` is repeatable and accepts comma-separated addresses) |
 
 CSV columns:
 
 ```csv
 status,group,current_bytes,latest_delta_bytes,latest_rate_bytes_per_day,baseline_rate_bytes_per_day,threshold_bytes_per_day,ratio
 ```
+
+When an alert destination is configured, `baseline` delivers only the groups marked `ABOVE`
+(the same multiplier and `--min-growth` decision shown in the table) and writes a one-line
+confirmation to stderr, keeping stdout unchanged for terminal or CSV output. If no group is above
+baseline, nothing is sent. Destinations can be combined; a failed delivery makes the command exit
+nonzero after printing the report.
+
+### `alert`
+
+Evaluate a baseline and deliver notifications without printing the full baseline table. This is
+the concise command to chain after a scheduled scan (for example `diskdelta scan ... && diskdelta
+alert ...`):
+
+```sh
+diskdelta alert snapshots.db --slack-webhook https://hooks.slack.com/services/...
+diskdelta alert snapshots.db --webhook https://ops.example.com/hooks/diskdelta
+diskdelta alert snapshots.db --email-webhook https://relay.example.com/email \
+  --email-to storage@example.com,oncall@example.com
+```
+
+`alert` accepts the same baseline selection options as `baseline` (`--id`, `--group-by`,
+`--window`, `--multiplier`, `--min-growth`, `--team-map`, `--ldap-uri`, `--ldap-base`) plus the
+alert destination options. At least one destination is required. It prints a summary such as
+`alert: sent 1 above-baseline group(s) to slack` and exits nonzero if delivery fails or the
+baseline has fewer than three snapshots.
+
+Alert payloads:
+
+- **Generic webhook:** `{"event":"diskdelta.alert","version":1,"root":...,"snapshot_id":...,
+  "scanned_at":...,"group_by":...,"window":...,"multiplier":...,"min_growth_bytes":...,
+  "above_baseline":N,"groups":[...]}` where each flagged group includes `group`,
+  `current_bytes`, `previous_bytes`, `latest_delta_bytes`, `latest_rate_bytes_per_day`,
+  `baseline_rate_bytes_per_day`, `threshold_bytes_per_day`, and `ratio`.
+- **Slack:** `{"text":"DiskDelta alert: ..."}` with one line per flagged group. Point
+  `--slack-webhook` at a Slack incoming webhook URL.
+- **Email relay:** `{"type":"email","to":[...],"subject":...,"text":...,"event":...,
+  "root":...,"snapshot_id":...,"groups":[...]}`. Slack and email are thin wrappers around the
+  same webhook transport; the relay turns the email payload into a message.
+
+`http://` webhooks are posted directly with a small standard-library client. `https://` URLs are
+sent through `curl` (available on current Linux, macOS, and Windows hosts); set `DISKDELTA_CURL`
+to use a different curl binary. Each delivery has a 10-second timeout and non-2xx responses are
+reported as errors with the status code.
 
 ### `watch`
 
@@ -350,9 +397,17 @@ snapshot #1 written to snapshots.db
 watch: sleeping 24h before the next scan
 ```
 
+When alert destination flags are given to `watch`, each successful scan also evaluates the
+baseline (using the same `--group-by`, `--window`, `--multiplier`, `--min-growth`, `--team-map`,
+and LDAP options as `baseline`) and delivers an alert once at least three snapshots exist and a
+group is above baseline. Alert failures are logged and counted without aborting the watch loop, and
+the final exit status is nonzero if any delivery failed.
+
 For unattended operation, prefer a host scheduler over a long-lived foreground process: if the
 host reboots, a cron entry, systemd timer, or Task Scheduler task keeps running without a manual
-restart. `schedule` generates those configurations.
+restart. `schedule` generates those configurations. To alert from a host scheduler, chain a
+one-shot `alert` after the scheduled scan (for example `diskdelta scan ... && diskdelta alert ...`
+in cron, or an `ExecStart` wrapper in systemd).
 
 ### `schedule`
 
@@ -601,7 +656,9 @@ Coverage includes:
 - scheduler generation for cron, systemd, and Task Scheduler, including quoting, XML escaping,
   explicit cron expressions, and unsupported-interval rejection;
 - baseline rolling-average growth rates, window limits, multiplier thresholds, minimum-growth
-  noise suppression, directory and owner grouping, CSV output, and insufficient-history errors.
+  noise suppression, directory and owner grouping, CSV output, and insufficient-history errors;
+- alert payload generation, URL parsing, HTTP delivery success/failure handling, Slack and email
+  wrapper payloads, minimum-growth suppression, and CLI delivery through `baseline` and `alert`.
 
 ## Stage 2 implementations
 
@@ -670,20 +727,18 @@ Still open in Stage 3:
 
 ## Stage 4 implementations
 
-Scheduling and baselines are implemented; alert delivery and retention are still open.
+Scheduling, baselines, and alert delivery are implemented; retention is still open.
 
 | Requirement | Implementation |
 |---|---|
 | Scheduling | `watch` scans immediately and repeats on `--every` until stopped or `--runs` is reached. `schedule` generates cron, systemd service+timer, or Windows Task Scheduler XML for a one-shot `diskdelta scan` per tick, forwarding scan options and quoting arguments for each format. |
 | Baselines | `baseline` computes a rolling mean growth rate per day from up to `--window` preceding snapshots and compares the latest interval against `baseline * --multiplier`. Supports `--group-by dir` (rollup totals) or `--group-by owner` (cached owner/team resolution), optional `--id`, and terminal or CSV output. |
-| Alerts | Not started (planned: webhook first, then Slack/email wrappers). |
+| Alerts | Generic webhook delivery POSTs a JSON alert with the flagged groups. Slack (`{"text": ...}`) and email (`to`/`subject`/`text` relay payload) are thin wrappers over the same transport. Delivery is available from `baseline`, `alert`, and `watch`; only `ABOVE` groups are sent, with non-2xx responses reported as errors. |
 | Retention | Not started (planned: prune old snapshots by age/count with optional thinning). |
-| Noise control | `--min-growth` sets a minimum absolute latest growth; groups are marked `ABOVE` only when both the multiplier threshold and the absolute guard are exceeded. Alert delivery will reuse this guard. |
+| Noise control | `--min-growth` sets a minimum absolute latest growth; groups are marked `ABOVE` only when both the multiplier threshold and the absolute guard are exceeded, and alert delivery reuses this guard. |
 
 Still open in Stage 4:
 
-- **Alerting.** Baseline reports mark groups above threshold, but there is no webhook, Slack, or
-  email delivery yet.
 - **Retention.** Snapshot databases grow without bound until pruning is implemented.
 - **Unattended validation.** The roadmap's exit check — running unattended for a week against a
   changing tree — has not been run.
