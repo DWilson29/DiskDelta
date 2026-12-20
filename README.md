@@ -22,7 +22,9 @@ interval in the foreground, and `schedule` generates ready-to-install cron, syst
 Windows Task Scheduler configuration from the same scan job. Baselines are implemented with a
 configurable rolling-average growth-rate model per directory or owner and a minimum-absolute-growth
 guard. Alerts are implemented for generic JSON webhooks, Slack incoming webhooks, and an email
-relay webhook, delivered from `baseline`, `alert`, or `watch`. Snapshot retention is still to come.
+relay webhook, delivered from `baseline`, `alert`, or `watch`. Retention is implemented: `retention`
+prunes snapshots by age, by count, or by thinning older history to daily and weekly buckets. The
+unattended week-long validation run is still open.
 
 ## Build
 
@@ -475,6 +477,30 @@ with elevated access.
 Intervals accept `s`, `m`, `h`, `d`, and `w`; plain integers are seconds. The scheduler invokes a
 one-shot `diskdelta scan` per tick, so no daemon stays resident between runs.
 
+### `retention`
+
+Prune old snapshots so the database does not grow without bound:
+
+```sh
+diskdelta retention /var/lib/diskdelta/snapshots.db --older-than 90d
+diskdelta retention /var/lib/diskdelta/snapshots.db --keep 30
+diskdelta retention /var/lib/diskdelta/snapshots.db --thin --dry-run
+```
+
+| Option | Meaning |
+|---|---|
+| `--older-than <age>` | Remove snapshots scanned more than this age ago (`d`, `w`, `m` = 30 days, `y` = 365 days) |
+| `--keep <n>` | Keep only the newest `n` snapshots (at least 1) |
+| `--thin` | Keep one snapshot per day for the last 30 days and one per 7-day bucket older than that |
+| `--dry-run` | List the snapshots that would be removed without deleting them |
+
+Rules combine as a union, and at least one rule is required. The newest snapshot is always kept so
+`diff`, `baseline`, and `stale` still have something to read. Thinning keeps the newest snapshot in
+each day or week bucket. Deleted snapshots cascade to their entries and directory rollups. Row
+deletions free space for later scans to reuse, but do not shrink the database file. Run `retention`
+from the same cron/systemd/Task Scheduler job or schedule as `scan` and `alert` so old history is
+pruned regularly. (`prune` is accepted as an alias for `retention`.)
+
 ### `gen`
 
 Generate a synthetic fixture tree with a realistic shape: many small files, a long tail of
@@ -727,19 +753,18 @@ Still open in Stage 3:
 
 ## Stage 4 implementations
 
-Scheduling, baselines, and alert delivery are implemented; retention is still open.
+Scheduling, baselines, alert delivery, and retention are implemented.
 
 | Requirement | Implementation |
 |---|---|
 | Scheduling | `watch` scans immediately and repeats on `--every` until stopped or `--runs` is reached. `schedule` generates cron, systemd service+timer, or Windows Task Scheduler XML for a one-shot `diskdelta scan` per tick, forwarding scan options and quoting arguments for each format. |
 | Baselines | `baseline` computes a rolling mean growth rate per day from up to `--window` preceding snapshots and compares the latest interval against `baseline * --multiplier`. Supports `--group-by dir` (rollup totals) or `--group-by owner` (cached owner/team resolution), optional `--id`, and terminal or CSV output. |
 | Alerts | Generic webhook delivery POSTs a JSON alert with the flagged groups. Slack (`{"text": ...}`) and email (`to`/`subject`/`text` relay payload) are thin wrappers over the same transport. Delivery is available from `baseline`, `alert`, and `watch`; only `ABOVE` groups are sent, with non-2xx responses reported as errors. |
-| Retention | Not started (planned: prune old snapshots by age/count with optional thinning). |
+| Retention | `retention <snapshot.db>` prunes snapshots by `--older-than AGE`, `--keep N`, or `--thin` (one per day for the last 30 days, then one per 7-day bucket); rules combine, the newest snapshot is always kept, and `--dry-run` previews removals. |
 | Noise control | `--min-growth` sets a minimum absolute latest growth; groups are marked `ABOVE` only when both the multiplier threshold and the absolute guard are exceeded, and alert delivery reuses this guard. |
 
 Still open in Stage 4:
 
-- **Retention.** Snapshot databases grow without bound until pruning is implemented.
 - **Unattended validation.** The roadmap's exit check — running unattended for a week against a
   changing tree — has not been run.
 

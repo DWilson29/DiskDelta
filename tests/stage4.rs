@@ -650,3 +650,161 @@ fn watch_scans_immediately_and_repeats_on_the_interval() {
     assert!(second.scanned_at >= first.scanned_at);
     assert_eq!(second.entry_count, first.entry_count);
 }
+
+#[test]
+fn retention_prunes_by_count_age_and_thinning() {
+    let temp = TempDir::new("retention");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.bin"), b"hello").unwrap();
+    let db = temp.path().join("snapshots.db");
+
+    let scan = || {
+        let output = Command::new(binary())
+            .arg("scan")
+            .arg(&root)
+            .arg("--out")
+            .arg(&db)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let snapshot_count = || {
+        let connection = store::open_read(&db).unwrap();
+        connection
+            .query_row("SELECT COUNT(*) FROM snapshot", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+
+    for _ in 0..4 {
+        scan();
+    }
+    assert_eq!(snapshot_count(), 4);
+
+    let output = Command::new(binary())
+        .arg("retention")
+        .arg(&db)
+        .arg("--keep")
+        .arg("2")
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("would remove 2 of 4"), "{stdout}");
+    assert_eq!(snapshot_count(), 4);
+
+    // All four scans happened on the same day, so thinning keeps only the
+    // newest one and cascades the old entries away.
+    let output = Command::new(binary())
+        .arg("retention")
+        .arg(&db)
+        .arg("--thin")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("removed 3 of 4"), "{stdout}");
+    assert_eq!(snapshot_count(), 1);
+    {
+        let connection = store::open_read(&db).unwrap();
+        let remaining: Vec<i64> = {
+            let mut statement = connection
+                .prepare("SELECT id FROM snapshot ORDER BY id")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(remaining, vec![4]);
+        let entry_snapshots: i64 = connection
+            .query_row("SELECT COUNT(DISTINCT snapshot_id) FROM entry", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(entry_snapshots, 1);
+    }
+
+    // Age pruning removes expired snapshots but keeps the newest one and its
+    // entries.
+    for _ in 0..3 {
+        scan();
+    }
+    assert_eq!(snapshot_count(), 4);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .execute(
+                "UPDATE snapshot SET scanned_at = ?1",
+                rusqlite::params![now - 40 * 86_400],
+            )
+            .unwrap();
+    }
+    let output = Command::new(binary())
+        .arg("retention")
+        .arg(&db)
+        .arg("--older-than")
+        .arg("30d")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("removed 3 of 4"), "{stdout}");
+    assert_eq!(snapshot_count(), 1);
+    {
+        let connection = store::open_read(&db).unwrap();
+        let meta = store::read_snapshot(&connection, None).unwrap();
+        assert_eq!(meta.id, 7);
+        let entries: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM entry WHERE snapshot_id = ?1",
+                [meta.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(entries as u64, meta.entry_count);
+        let orphaned: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM entry WHERE snapshot_id <> ?1",
+                [meta.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphaned, 0);
+    }
+
+    let output = Command::new(binary())
+        .arg("retention")
+        .arg(&db)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires --older-than, --keep, or --thin"),
+        "{stderr}"
+    );
+}
