@@ -8,6 +8,7 @@ use std::time::Duration;
 use diskdelta::alerts::{self, AlertOptions};
 use diskdelta::baseline::{self, BaselineOptions, GroupBy, DEFAULT_MULTIPLIER, DEFAULT_TOP, DEFAULT_WINDOW};
 use diskdelta::owners::{LdapConfig, OwnerCache, TeamMap};
+use diskdelta::retention::{self, RetentionOptions};
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
 use diskdelta::schedule::{self, ScheduleSpec, Scheduler};
 use diskdelta::stale::{self, StaleOptions, TimeField, DEFAULT_OLDER_THAN_DAYS};
@@ -48,6 +49,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::Alert(command) => run_alert(command),
         Command::Watch(command) => run_watch(command),
         Command::Schedule(command) => run_schedule(command),
+        Command::Retention(command) => run_retention(command),
         Command::Gen(command) => run_gen(command),
     }
 }
@@ -83,6 +85,8 @@ fn usage() -> &'static str {
                   [--format cron|systemd|task-scheduler] [--name NAME]
                   [--binary PATH] [--output-dir DIR]
                   [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
+  diskdelta retention <snapshot.db> [--older-than AGE] [--keep N]
+                  [--thin] [--dry-run]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
   diskdelta help
 
@@ -130,6 +134,12 @@ exactly, or an explicit five-field --cron expression (for example '0 2 * * *').
 file is printed to stdout (systemd prints its service and timer files with
 headers); with --output-dir the files are written there.
 
+retention prunes snapshots from a database. --older-than removes snapshots
+scanned more than AGE ago (d, w, m, y), --keep N keeps only the newest N, and
+--thin keeps one snapshot per day for the last 30 days and one per week before
+that. Rules combine, at least one is required, and the newest snapshot is
+always kept. --dry-run lists what would be removed without deleting it.
+
 --exclude may be repeated. A pattern without / matches a file name at any
 depth (for example '*.tmp' or 'node_modules'); a pattern with / matches the
 snapshot-relative path (for example 'data/cache/**').
@@ -148,6 +158,7 @@ enum Command {
     Alert(AlertCommand),
     Watch(WatchCommand),
     Schedule(ScheduleCommand),
+    Retention(RetentionCommand),
     Gen(GenCommand),
 }
 
@@ -235,6 +246,14 @@ struct ScheduleCommand {
     output_dir: Option<PathBuf>,
 }
 
+struct RetentionCommand {
+    db: PathBuf,
+    older_than_seconds: Option<i64>,
+    keep: Option<usize>,
+    thin: bool,
+    dry_run: bool,
+}
+
 struct GenCommand {
     options: GenOptions,
 }
@@ -254,6 +273,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         "alert" | "alerts" => parse_alert(&args[1..]),
         "watch" => parse_watch(&args[1..]),
         "schedule" => parse_schedule(&args[1..]),
+        "retention" | "prune" => parse_retention(&args[1..]),
         "gen" | "generate" => parse_gen(&args[1..]),
         // Keep the Stage 0 invocation working: `diskdelta <path>` scans.
         _ => parse_scan(args),
@@ -1362,6 +1382,75 @@ fn parse_schedule(args: &[OsString]) -> Result<Command, String> {
     }))
 }
 
+fn parse_retention(args: &[OsString]) -> Result<Command, String> {
+    let mut db: Option<PathBuf> = None;
+    let mut older_than_seconds: Option<i64> = None;
+    let mut keep: Option<usize> = None;
+    let mut thin = false;
+    let mut dry_run = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        let text = arg.to_str();
+
+        match text {
+            Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--older-than") => {
+                let value = take_value(args, &mut index, "--older-than")?;
+                set_once(
+                    &mut older_than_seconds,
+                    parse_age_seconds(value, "--older-than")?,
+                    "age threshold",
+                )?;
+            }
+            Some(value) if value.starts_with("--older-than=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut older_than_seconds,
+                    parse_age_seconds(OsStr::new(text), "--older-than")?,
+                    "age threshold",
+                )?;
+            }
+            Some("--keep") => {
+                let value = take_value(args, &mut index, "--keep")?;
+                set_once(&mut keep, parse_positive_usize(value, "--keep")?, "keep count")?;
+            }
+            Some(value) if value.starts_with("--keep=") => {
+                let text = value.splitn(2, '=').nth(1).unwrap_or("");
+                set_once(
+                    &mut keep,
+                    parse_positive_usize(OsStr::new(text), "--keep")?,
+                    "keep count",
+                )?;
+            }
+            Some("--thin") => thin = true,
+            Some("--dry-run") => dry_run = true,
+            Some(value) if value.starts_with('-') && value != "-" => {
+                return Err(format!("error: unknown option {value}"));
+            }
+            _ => set_once(&mut db, PathBuf::from(arg), "snapshot database")?,
+        }
+
+        index += 1;
+    }
+
+    let db = db.ok_or_else(|| "error: retention requires a snapshot database".to_string())?;
+    if older_than_seconds.is_none() && keep.is_none() && !thin {
+        return Err(
+            "error: retention requires --older-than, --keep, or --thin".to_string(),
+        );
+    }
+
+    Ok(Command::Retention(RetentionCommand {
+        db,
+        older_than_seconds,
+        keep,
+        thin,
+        dry_run,
+    }))
+}
+
 fn parse_gen(args: &[OsString]) -> Result<Command, String> {
     let mut root: Option<PathBuf> = None;
     let mut files: Option<u64> = None;
@@ -2065,6 +2154,59 @@ fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+fn run_retention(command: RetentionCommand) -> Result<(), String> {
+    if !command.db.exists() {
+        return Err(format!("{}: snapshot database not found", command.db.display()));
+    }
+    // Dry runs use a read-only connection so they cannot migrate or otherwise
+    // modify the database.
+    let mut connection = if command.dry_run {
+        store::open_read(&command.db)
+            .map_err(|err| format!("{}: {err}", command.db.display()))?
+    } else {
+        let connection = rusqlite::Connection::open(&command.db)
+            .map_err(|err| format!("{}: {err}", command.db.display()))?;
+        store::configure_write(&connection).map_err(|err| err.to_string())?;
+        store::ensure_schema(&connection).map_err(|err| err.to_string())?;
+        connection
+    };
+
+    let options = RetentionOptions {
+        older_than_seconds: command.older_than_seconds,
+        keep: command.keep,
+        thin: command.thin,
+    };
+    let plan = retention::plan(&connection, &options, diskdelta::unix_now())
+        .map_err(|err| err.to_string())?;
+    if plan.remove.is_empty() {
+        println!(
+            "retention: nothing to remove; {} snapshot(s) kept",
+            plan.kept()
+        );
+        return Ok(());
+    }
+    if command.dry_run {
+        println!(
+            "retention: would remove {} of {} snapshot(s); {} kept",
+            plan.remove.len(),
+            plan.snapshots.len(),
+            plan.kept()
+        );
+        for point in &plan.remove {
+            println!("  #{} scanned_at={}", point.id, point.scanned_at);
+        }
+        return Ok(());
+    }
+
+    let removed = retention::apply(&mut connection, &plan.remove).map_err(|err| err.to_string())?;
+    println!(
+        "retention: removed {removed} of {} snapshot(s); {} kept",
+        plan.snapshots.len(),
+        plan.kept()
+    );
     Ok(())
 }
 
