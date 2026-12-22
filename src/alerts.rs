@@ -865,6 +865,7 @@ mod tests {
                     host: Some("test"),
                     tool_version: "test",
                     scan_options: None,
+            ntfs_state: None,
                 },
             )
             .unwrap();

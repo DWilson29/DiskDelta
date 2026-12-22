@@ -4,6 +4,7 @@ pub mod alerts;
 pub mod baseline;
 pub mod diff;
 pub mod exclude;
+pub mod ntfs;
 pub mod owners;
 pub mod retention;
 pub mod scanner;

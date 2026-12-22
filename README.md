@@ -26,6 +26,14 @@ relay webhook, delivered from `baseline`, `alert`, or `watch`. Retention is impl
 prunes snapshots by age, by count, or by thinning older history to daily and weekly buckets. The
 unattended week-long validation run is still open.
 
+**Stage 5 NTFS fast path** is implemented as an opt-in Windows acceleration plus a cross-platform
+raw-image reader used for fixture tests. Full scans parse the NTFS MFT directly and rebuild paths
+from parent references; incremental scans replay the USN journal since the previous snapshot and
+fall back to a full MFT scan on journal id changes, wrap-around, or incompatible checkpoints.
+Without elevation or on non-NTFS filesystems, `--ntfs` warns and uses the portable scanner.
+`--ntfs-image` scans a raw NTFS image on any platform. The live Windows-volume validation and
+benchmark exit criterion has not been run on this host.
+
 ## Build
 
 ```sh
@@ -85,6 +93,9 @@ Options:
 | `--batch <n>` | Entries per writer batch (default 2048) |
 | `--exclude <glob>` | Skip matching paths; repeatable (see below) |
 | `--cross-mounts` | Walk onto other filesystems (default: stay on the root filesystem) |
+| `--ntfs`, `--fast-path` | Use the NTFS MFT fast path on a Windows drive path; falls back to the portable scanner when unavailable |
+| `--incremental` | With `--ntfs`, apply the USN journal delta since the previous fast-path snapshot |
+| `--ntfs-image <file>` | Read a raw NTFS image file instead of a live volume (the path argument is the directory inside the image, usually `/`) |
 
 Exclude patterns use shell-style globs. A pattern without `/` matches a file name at any
 depth, so `--exclude '*.tmp'` and `--exclude node_modules` work as expected. A pattern with
@@ -107,6 +118,52 @@ snapshot #2 written to snapshots.db
 
 The summary is the measurement surface: throughput, database size per entry, peak RSS,
 apparent versus allocated bytes, and how many hardlinks or mount points were collapsed.
+
+### NTFS fast path
+
+On Windows, `--ntfs` reads the MFT of a local NTFS volume instead of walking directories and
+stating every file. It requires administrator rights to open the raw volume:
+
+```powershell
+diskdelta scan C:\ --ntfs --out snapshots.db
+```
+
+Subdirectory roots work too (`diskdelta scan C:\Shares --ntfs --out snapshots.db`), in which case
+only that subtree is written and paths are rebased to `.`. `--exclude` globs are applied after
+rebasing, with the same pruning semantics as the portable scanner.
+
+For repeat scans, enable the volume's USN journal (for example `fsutil usn createjournal m=1000
+a=100 C:`) and pass `--incremental`:
+
+```powershell
+diskdelta scan C:\ --ntfs --incremental --out snapshots.db
+diskdelta scan C:\ --ntfs --incremental --out snapshots.db
+```
+
+The first fast-path scan records the volume serial and USN journal checkpoint in
+`snapshot.ntfs_state`, and every entry records its NTFS file id in `entry.file_id`. Incremental
+scans copy the previous snapshot inside SQLite, replay USN records since the checkpoint, and
+refresh only changed files from the MFT. If elevation or raw-volume access is missing, or the
+filesystem is not NTFS, `--ntfs` prints a warning and writes the snapshot with the portable
+scanner. If the journal id changes, the journal wraps past the saved checkpoint, the volume serial
+changes, the previous snapshot lacks NTFS state, or scan options such as excludes changed, the
+incremental path warns and does a full MFT scan.
+
+Raw images can be scanned on any platform, which is also how the fixture tests exercise the MFT
+and USN parsers without a Windows volume:
+
+```sh
+diskdelta scan / --ntfs-image volume.img --out snapshots.db
+diskdelta scan /docs --ntfs-image volume.img --out docs.db
+```
+
+Known limits of this first implementation: extension records are merged by their base record id
+(attribute-list entries are not walked individually), `$MFT`'s own run list is read only from its
+base record, owner SIDs are read from resident `$SECURITY_DESCRIPTOR` attributes only, and raw
+image files do not carry a USN journal so they always take the full MFT path. Full MFT scans
+buffer the record metadata and reconstructed entries before streaming them to the writer, so
+memory scales with the number of files on the volume. The live Windows-volume benchmark against
+the portable scanner is still open.
 
 ### `diff`
 
@@ -442,7 +499,7 @@ paths are printed.
 | `--name <name>` | Unit/file/task name prefix (default `diskdelta`; letters, digits, `.`, `_`, `-`) |
 | `--binary <path>` | Binary to invoke (default: path of the running `diskdelta` executable) |
 | `--output-dir <dir>` | Write generated files here instead of printing them |
-| `--threads`, `--batch`, `--exclude`, `--cross-mounts` | Forwarded to each scheduled `scan` |
+| `--threads`, `--batch`, `--exclude`, `--cross-mounts`, `--ntfs`, `--incremental`, `--ntfs-image` | Forwarded to each scheduled `scan` |
 
 **systemd.** Writes `<name>.service` and `<name>.timer`. The timer starts one interval after
 activation and repeats after each service run (`OnActiveSec` / `OnUnitActiveSec`), so scans do not
@@ -554,6 +611,10 @@ generator as a user that can do so; the scanner records whatever UID/GID the fil
 - Unreadable or vanished entries are counted and logged, not fatal.
 - If the database lives inside the scanned tree, the database, WAL, SHM, and journal files are
   skipped.
+- On Windows, `--ntfs` bypasses directory traversal and reads the MFT through a raw volume
+  handle (admin required). It skips NTFS metadata records (`$MFT`, `$Extend`, and the other
+  reserved root files), shares the same bounded writer queue, excludes, snapshot schema, and
+  rollup builder as the portable walker, and stamps each entry with its NTFS file id.
 
 ## Snapshot format
 
@@ -561,7 +622,7 @@ Each `scan --out` appends one row to `snapshot`, one row per filesystem entry to
 one row per directory to `directory_rollup`. A snapshot is written in one transaction, so an
 interrupted scan leaves no partial snapshot. The database uses WAL mode and is checkpointed after
 the scan so the reported size covers the complete snapshot. `PRAGMA user_version` is the format
-version (currently `5`).
+version (currently `6`).
 
 The rollups are the fast path for `diff`. Each directory stores bytes and regular-file counts
 directly inside it (`own_*`) and cumulatively for its subtree (`total_*`). `own_file_bytes`
@@ -580,7 +641,8 @@ CREATE TABLE snapshot (
     total_bytes     INTEGER NOT NULL,
     total_allocated INTEGER NOT NULL,  -- allocated bytes across all entries
     error_count     INTEGER NOT NULL,
-    scan_options    TEXT               -- JSON: threads, batch_size, cross_mounts, excludes
+    scan_options    TEXT,              -- JSON: threads, batch_size, cross_mounts, excludes, ntfs, incremental
+    ntfs_state      TEXT               -- JSON: volume_serial, journal_id, next_usn
 );
 
 CREATE TABLE entry (
@@ -593,10 +655,12 @@ CREATE TABLE entry (
     atime       INTEGER,            -- unix seconds
     uid         INTEGER,            -- unix only
     gid         INTEGER,            -- unix only
-    sid         TEXT                -- Windows owner SID
+    sid         TEXT,               -- Windows owner SID
+    file_id     TEXT                -- NTFS file id / record number (fast path only)
 );
 
 CREATE INDEX entry_snapshot_path ON entry(snapshot_id, path);
+CREATE INDEX entry_snapshot_file_id ON entry(snapshot_id, file_id);
 
 CREATE TABLE directory_rollup (
     snapshot_id    INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
@@ -612,7 +676,8 @@ CREATE TABLE directory_rollup (
 
 Old versions are migrated in place when a database is opened for writing: version 2 gains the
 `entry.allocated` column, versions 2 and 3 gain `total_allocated`, `scan_options`, and the rollup
-table, and versions 2 through 4 gain `entry.sid`. Snapshots that predate version 4 have no rollup
+table, versions 2 through 4 gain `entry.sid`, and versions 2 through 5 gain `entry.file_id` and
+`snapshot.ntfs_state`. Snapshots that predate version 4 have no rollup
 rows, so `diff` falls back to aggregating entries for them. Re-scan a tree to get the fast path;
 nothing needs to be deleted first. Read-only version-4 snapshots remain reportable: `stale` detects
 the missing SID column and treats it as NULL.
@@ -659,7 +724,7 @@ Coverage includes:
 - top-selection and tree rendering;
 - CSV escaping;
 - snapshot metadata including serialized scan options;
-- schema migration from format versions 2, 3, and 4 to 5, with old snapshots still diffable and
+- schema migration from format versions 2 through 5 to 6, with old snapshots still diffable and
   reportable;
 - synthetic generation;
 - end-to-end scan + diff with the database inside the scanned tree;
@@ -684,7 +749,14 @@ Coverage includes:
 - baseline rolling-average growth rates, window limits, multiplier thresholds, minimum-growth
   noise suppression, directory and owner grouping, CSV output, and insufficient-history errors;
 - alert payload generation, URL parsing, HTTP delivery success/failure handling, Slack and email
-  wrapper payloads, minimum-growth suppression, and CLI delivery through `baseline` and `alert`.
+  wrapper payloads, minimum-growth suppression, and CLI delivery through `baseline` and `alert`;
+- NTFS boot-sector parsing, data run decoding, MFT fixups, resident and non-resident attributes,
+  extension-record merging, DOS-name filtering, deleted-record skipping, SID parsing, path
+  reconstruction, root rebasing, excludes, and hardlink dedup;
+- USN v2/v3 record parsing, incremental create/rename/delete replay, journal checkpoint state,
+  and fallback on a changed journal id;
+- end-to-end `scan --ntfs-image` snapshots, subdirectory rebasing, clear image errors, and
+  graceful `--ntfs` fallback to the portable scanner.
 
 ## Stage 2 implementations
 
@@ -706,7 +778,7 @@ Snapshot format and diff engine, from the rest of Stage 2:
 |---|---|
 | Per-directory rollups | `directory_rollup` stores own and cumulative bytes plus regular-file counts for every directory, including empty leaves, inside the snapshot transaction. |
 | Snapshot metadata | `snapshot` records root, scan time, host, tool version, duration, entry/error counts, apparent and allocated totals, and JSON scan options (threads, batch size, cross-mounts, excludes). |
-| Format versioning | `PRAGMA user_version` is 5. Versions 2, 3, and 4 migrate in place; old snapshots without rollups still diff via the entry fallback, and read-only version-4 snapshots stay reportable. |
+| Format versioning | `PRAGMA user_version` is 6. Versions 2 through 5 migrate in place; old snapshots without rollups still diff via the entry fallback, and read-only version-4 snapshots stay reportable. |
 | Diff any two snapshots | Compare newest snapshots across two databases, or select snapshots by id in one database. |
 | Added, removed, and moved directories | Added/removed directories are zero-filled; unchanged relocated subtrees are detected as moves with unique matching and nested-match collapsing. |
 | Top N tree or flat CSV | Tree selection ranks by direct regular-file growth, with `--top` and `--flat` CSV output. |
