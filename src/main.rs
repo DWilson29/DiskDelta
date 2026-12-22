@@ -9,6 +9,7 @@ use diskdelta::alerts::{self, AlertOptions};
 use diskdelta::baseline::{self, BaselineOptions, GroupBy, DEFAULT_MULTIPLIER, DEFAULT_TOP, DEFAULT_WINDOW};
 use diskdelta::owners::{LdapConfig, OwnerCache, TeamMap};
 use diskdelta::retention::{self, RetentionOptions};
+use diskdelta::ntfs;
 use diskdelta::scanner::{self, ScanOptions, ScanStats};
 use diskdelta::schedule::{self, ScheduleSpec, Scheduler};
 use diskdelta::stale::{self, StaleOptions, TimeField, DEFAULT_OLDER_THAN_DAYS};
@@ -58,6 +59,7 @@ fn usage() -> &'static str {
     r#"usage:
   diskdelta scan <path> [--out <snapshot.db>] [--threads N] [--batch N]
                 [--exclude GLOB]... [--cross-mounts]
+                [--ntfs [--incremental]] [--ntfs-image FILE]
   diskdelta diff <old.db> <new.db> [--old-id N] [--new-id N] [--top N] [--flat]
   diskdelta stale <snapshot.db> [--id N] [--older-than AGE] [--time-field FIELD]
                   [--top N] [--top-dirs N] [--csv] [--html FILE]
@@ -75,6 +77,7 @@ fn usage() -> &'static str {
                  [--email-webhook URL --email-to ADDR]...
   diskdelta watch <path> --out <snapshot.db> --every INTERVAL [--runs N]
                   [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
+                  [--ntfs [--incremental]] [--ntfs-image FILE]
                   [--group-by dir|owner] [--window N] [--multiplier X]
                   [--min-growth BYTES] [--team-map FILE]
                   [--ldap-uri URI --ldap-base DN]
@@ -85,6 +88,7 @@ fn usage() -> &'static str {
                   [--format cron|systemd|task-scheduler] [--name NAME]
                   [--binary PATH] [--output-dir DIR]
                   [--threads N] [--batch N] [--exclude GLOB]... [--cross-mounts]
+                  [--ntfs [--incremental]] [--ntfs-image FILE]
   diskdelta retention <snapshot.db> [--older-than AGE] [--keep N]
                   [--thin] [--dry-run]
   diskdelta gen <path> --files N [--depth N] [--seed N] [--max-size BYTES] [--force]
@@ -146,6 +150,13 @@ snapshot-relative path (for example 'data/cache/**').
 --cross-mounts opts in to walking across filesystem boundaries; the default
 stays on the root filesystem.
 
+--ntfs opts in to the Windows NTFS MFT fast path on a local drive path (for
+example C:\). --incremental replays the USN journal since the previous
+fast-path snapshot and falls back to a full MFT scan when the journal id
+changes or wraps. Without elevation the fast path prints a warning and falls
+back to the portable scanner. --ntfs-image reads a raw NTFS image file instead
+of a live volume (the path is the directory inside the image, usually /).
+
 counts and sizes accept suffixes: 1M, 10M, 1G (powers of 1000)."#
 }
 
@@ -169,6 +180,9 @@ struct ScanCommand {
     batch_size: Option<usize>,
     excludes: Vec<String>,
     cross_mounts: bool,
+    ntfs: bool,
+    incremental: bool,
+    ntfs_image: Option<PathBuf>,
 }
 
 struct DiffCommand {
@@ -287,6 +301,9 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
     let mut batch_size: Option<usize> = None;
     let mut excludes: Vec<String> = Vec::new();
     let mut cross_mounts = false;
+    let mut ntfs = false;
+    let mut incremental = false;
+    let mut ntfs_image: Option<PathBuf> = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -338,6 +355,24 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
                 excludes.push(parse_glob(OsStr::new(value), "--exclude")?);
             }
             Some("--cross-mounts") => cross_mounts = true,
+            Some("--ntfs") | Some("--fast-path") => ntfs = true,
+            Some("--incremental") => {
+                ntfs = true;
+                incremental = true;
+            }
+            Some("--ntfs-image") => {
+                let value = take_value(args, &mut index, "--ntfs-image")?;
+                ntfs = true;
+                set_once(&mut ntfs_image, PathBuf::from(value), "NTFS image")?;
+            }
+            Some(value) if value.starts_with("--ntfs-image=") => {
+                let path = value.splitn(2, '=').nth(1).unwrap_or("");
+                if path.is_empty() {
+                    return Err("error: --ntfs-image requires a path".to_string());
+                }
+                ntfs = true;
+                set_once(&mut ntfs_image, PathBuf::from(path), "NTFS image")?;
+            }
             Some(value) if value.starts_with('-') && value != "-" => {
                 return Err(format!("error: unknown option {value}"));
             }
@@ -355,6 +390,9 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
         batch_size,
         excludes,
         cross_mounts,
+        ntfs,
+        incremental,
+        ntfs_image,
     }))
 }
 
@@ -1734,8 +1772,25 @@ fn parse_count(value: &OsStr, flag: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("error: {flag} is too large"))
 }
 
+fn scan_once(options: &ScanOptions) -> diskdelta::Result<ScanStats> {
+    if options.ntfs {
+        match ntfs::scan(options) {
+            Ok(stats) => Ok(stats),
+            Err(err) if options.ntfs_image.is_none() => {
+                eprintln!(
+                    "warning: NTFS fast path unavailable ({err}); falling back to the portable scanner"
+                );
+                scanner::scan(options)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        scanner::scan(options)
+    }
+}
+
 fn run_scan(command: ScanCommand) -> Result<(), String> {
-    if !command.root.is_dir() {
+    if command.ntfs_image.is_none() && !command.root.is_dir() {
         return Err(format!("{} is not a directory", command.root.display()));
     }
 
@@ -1745,15 +1800,21 @@ fn run_scan(command: ScanCommand) -> Result<(), String> {
             options.threads = command.threads;
             options.excludes = command.excludes;
             options.cross_mounts = command.cross_mounts;
+            options.ntfs = command.ntfs;
+            options.ntfs_incremental = command.incremental;
+            options.ntfs_image = command.ntfs_image.clone();
             if let Some(batch_size) = command.batch_size {
                 options.batch_size = batch_size;
             }
 
-            let stats = scanner::scan(&options).map_err(|err| err.to_string())?;
+            let stats = scan_once(&options).map_err(|err| err.to_string())?;
             print_snapshot_summary(&options.db_path, &stats);
             Ok(())
         }
         None => {
+            if command.ntfs {
+                return Err("--ntfs requires --out <snapshot.db>".to_string());
+            }
             scanner::scan_tsv_with(&command.root, &command.excludes, command.cross_mounts)
                 .map_err(|err| err.to_string())?;
             Ok(())
@@ -1993,7 +2054,7 @@ fn evaluate_watch_alert(
 }
 
 fn run_watch(command: WatchCommand) -> Result<(), String> {
-    if !command.scan.root.is_dir() {
+    if command.scan.ntfs_image.is_none() && !command.scan.root.is_dir() {
         return Err(format!("{} is not a directory", command.scan.root.display()));
     }
     let out = command
@@ -2006,6 +2067,9 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
     options.threads = command.scan.threads;
     options.excludes = command.scan.excludes.clone();
     options.cross_mounts = command.scan.cross_mounts;
+    options.ntfs = command.scan.ntfs;
+    options.ntfs_incremental = command.scan.incremental;
+    options.ntfs_image = command.scan.ntfs_image.clone();
     if let Some(batch_size) = command.scan.batch_size {
         options.batch_size = batch_size;
     }
@@ -2038,7 +2102,7 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
             Some(total) => eprintln!("watch: scan {run}/{total} starting"),
             None => eprintln!("watch: scan {run} starting"),
         }
-        match scanner::scan(&options) {
+        match scan_once(&options) {
             Ok(stats) => {
                 println!("watch: scan {run} complete");
                 print_snapshot_summary(&out, &stats);
@@ -2094,7 +2158,7 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
 }
 
 fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
-    if !command.scan.root.is_dir() {
+    if command.scan.ntfs_image.is_none() && !command.scan.root.is_dir() {
         return Err(format!("{} is not a directory", command.scan.root.display()));
     }
     let out = command
@@ -2123,6 +2187,16 @@ fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
     }
     if command.scan.cross_mounts {
         args.push("--cross-mounts".to_string());
+    }
+    if command.scan.ntfs {
+        args.push("--ntfs".to_string());
+    }
+    if command.scan.incremental {
+        args.push("--incremental".to_string());
+    }
+    if let Some(image) = &command.scan.ntfs_image {
+        args.push("--ntfs-image".to_string());
+        args.push(image.to_string_lossy().into_owned());
     }
 
     let spec = ScheduleSpec {

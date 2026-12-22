@@ -17,13 +17,15 @@ use crate::{parent_dir, Result, KIND_DIR, KIND_FILE};
 ///
 /// Version 4 adds per-directory rollups (`directory_rollup`) and richer
 /// snapshot metadata (`total_allocated`, `scan_options`). Version 5 adds the
-/// Windows owner SID (`entry.sid`). Older versions are migrated in place when a
-/// database is opened for writing, and remain readable when opened read-only;
-/// the stale report detects a missing `sid` column instead of assuming it.
-pub const SCHEMA_VERSION: i64 = 5;
+/// Windows owner SID (`entry.sid`). Version 6 adds `entry.file_id` and
+/// `snapshot.ntfs_state` for the NTFS fast path and USN journal checkpoints.
+/// Older versions are migrated in place when a database is opened for writing,
+/// and remain readable when opened read-only; the stale report detects a
+/// missing `sid` column instead of assuming it.
+pub const SCHEMA_VERSION: i64 = 6;
 
 pub const ENTRY_COLUMNS: &str =
-    "snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid";
+    "snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid, file_id";
 
 pub struct NewSnapshot<'a> {
     pub root: &'a str,
@@ -32,6 +34,8 @@ pub struct NewSnapshot<'a> {
     pub tool_version: &'a str,
     /// Compact JSON description of the options used for this scan.
     pub scan_options: Option<&'a str>,
+    /// NTFS volume/journal checkpoint for incremental scans, if any.
+    pub ntfs_state: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +53,8 @@ pub struct SnapshotMeta {
     /// Compact JSON description of the options used for this scan, if the
     /// snapshot was written by a version-4-or-newer build.
     pub scan_options: Option<String>,
+    /// NTFS journal checkpoint, if the snapshot was written by the fast path.
+    pub ntfs_state: Option<String>,
 }
 
 pub fn open_read(path: &Path) -> Result<Connection> {
@@ -111,6 +117,16 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch("ALTER TABLE entry ADD COLUMN sid TEXT;")?;
     }
 
+    // Version 6 adds the NTFS file id and the per-snapshot journal checkpoint.
+    // Both are nullable so old snapshots remain usable and full portable scans
+    // simply leave them NULL.
+    if (2..=5).contains(&version) && !has_column(conn, "entry", "file_id")? {
+        conn.execute_batch("ALTER TABLE entry ADD COLUMN file_id TEXT;")?;
+    }
+    if (2..=5).contains(&version) && !has_column(conn, "snapshot", "ntfs_state")? {
+        conn.execute_batch("ALTER TABLE snapshot ADD COLUMN ntfs_state TEXT;")?;
+    }
+
     // Versions 2 and 3 predate the richer snapshot metadata. The per-directory
     // rollups are deliberately not backfilled: old snapshots keep working via
     // the entry-aggregating fallback in `load_dir_sizes`, and new scans get the
@@ -142,7 +158,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
              total_bytes     INTEGER NOT NULL,
              total_allocated INTEGER NOT NULL DEFAULT 0,
              error_count     INTEGER NOT NULL,
-             scan_options    TEXT
+             scan_options    TEXT,
+             ntfs_state      TEXT
          );
          CREATE TABLE IF NOT EXISTS entry (
              snapshot_id INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
@@ -154,10 +171,13 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
              atime       INTEGER,
              uid         INTEGER,
              gid         INTEGER,
-             sid         TEXT
+             sid         TEXT,
+             file_id     TEXT
          );
          CREATE INDEX IF NOT EXISTS entry_snapshot_path
              ON entry(snapshot_id, path);
+         CREATE INDEX IF NOT EXISTS entry_snapshot_file_id
+             ON entry(snapshot_id, file_id);
          CREATE TABLE IF NOT EXISTS directory_rollup (
              snapshot_id    INTEGER NOT NULL REFERENCES snapshot(id) ON DELETE CASCADE,
              path           TEXT NOT NULL,
@@ -204,14 +224,15 @@ pub fn insert_snapshot(tx: &Transaction<'_>, meta: &NewSnapshot<'_>) -> Result<i
     tx.execute(
         "INSERT INTO snapshot
              (root, scanned_at, host, tool_version, duration_ms, entry_count, total_bytes,
-              total_allocated, error_count, scan_options)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0, ?5)",
+              total_allocated, error_count, scan_options, ntfs_state)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, 0, ?5, ?6)",
         params![
             meta.root,
             meta.scanned_at,
             meta.host,
             meta.tool_version,
             meta.scan_options,
+            meta.ntfs_state,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -259,27 +280,30 @@ pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta>
     }
 
     let modern = version >= 4;
-    let sql = match (id, modern) {
-        (Some(_), true) => {
-            "SELECT id, root, scanned_at, host, tool_version, duration_ms,
-                    entry_count, total_bytes, total_allocated, error_count, scan_options
+    let v6 = version >= 6;
+    let modern_columns = if v6 {
+        "entry_count, total_bytes, total_allocated, error_count, scan_options, ntfs_state"
+    } else {
+        "entry_count, total_bytes, total_allocated, error_count, scan_options"
+    };
+    let old_columns = "entry_count, total_bytes, error_count";
+    let sql = match id {
+        Some(_) if modern => format!(
+            "SELECT id, root, scanned_at, host, tool_version, duration_ms, {modern_columns}
                FROM snapshot WHERE id = ?1"
-        }
-        (None, true) => {
-            "SELECT id, root, scanned_at, host, tool_version, duration_ms,
-                    entry_count, total_bytes, total_allocated, error_count, scan_options
+        ),
+        None if modern => format!(
+            "SELECT id, root, scanned_at, host, tool_version, duration_ms, {modern_columns}
                FROM snapshot ORDER BY id DESC LIMIT 1"
-        }
-        (Some(_), false) => {
-            "SELECT id, root, scanned_at, host, tool_version, duration_ms,
-                    entry_count, total_bytes, error_count
+        ),
+        Some(_) => format!(
+            "SELECT id, root, scanned_at, host, tool_version, duration_ms, {old_columns}
                FROM snapshot WHERE id = ?1"
-        }
-        (None, false) => {
-            "SELECT id, root, scanned_at, host, tool_version, duration_ms,
-                    entry_count, total_bytes, error_count
+        ),
+        None => format!(
+            "SELECT id, root, scanned_at, host, tool_version, duration_ms, {old_columns}
                FROM snapshot ORDER BY id DESC LIMIT 1"
-        }
+        ),
     };
 
     let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SnapshotMeta> {
@@ -300,15 +324,16 @@ pub fn read_snapshot(conn: &Connection, id: Option<i64>) -> Result<SnapshotMeta>
             },
             error_count: row.get::<_, i64>(error_index)?.max(0) as u64,
             scan_options: if modern { row.get(10)? } else { None },
+            ntfs_state: if v6 { row.get(11)? } else { None },
         })
     };
 
     let meta = match id {
         Some(id) => conn
-            .query_row(sql, [id], map_row)
+            .query_row(&sql, [id], map_row)
             .optional()?
             .ok_or_else(|| format!("snapshot #{id} not found in {}", database_path(conn)))?,
-        None => conn.query_row(sql, [], map_row).optional()?.ok_or_else(|| {
+        None => conn.query_row(&sql, [], map_row).optional()?.ok_or_else(|| {
             format!("{} contains no snapshots; run `diskdelta scan` first", database_path(conn))
         })?,
     };
@@ -607,6 +632,26 @@ pub fn encode_scan_options(
     out
 }
 
+/// `encode_scan_options` plus the NTFS fast-path flags. Keeping the original
+/// function above stable means older snapshots and tests stay byte-compatible.
+pub fn encode_scan_options_ext(
+    threads: Option<usize>,
+    batch_size: usize,
+    excludes: &[String],
+    cross_mounts: bool,
+    ntfs: bool,
+    incremental: bool,
+) -> String {
+    let mut out = encode_scan_options(threads, batch_size, excludes, cross_mounts);
+    out.pop();
+    out.push_str(",\"ntfs\":");
+    out.push_str(if ntfs { "true" } else { "false" });
+    out.push_str(",\"incremental\":");
+    out.push_str(if incremental { "true" } else { "false" });
+    out.push('}');
+    out
+}
+
 fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
@@ -652,6 +697,7 @@ mod tests {
             host: Some("test"),
             tool_version: "test",
             scan_options: options,
+            ntfs_state: None,
         }
     }
 
@@ -923,6 +969,61 @@ mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert!(has_entry_column(&conn, "sid").unwrap());
+    }
+
+    #[test]
+    fn migrates_version_5_and_adds_ntfs_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id              INTEGER PRIMARY KEY,
+                 root            TEXT NOT NULL,
+                 scanned_at      INTEGER NOT NULL,
+                 host            TEXT,
+                 tool_version    TEXT NOT NULL,
+                 duration_ms     INTEGER NOT NULL,
+                 entry_count     INTEGER NOT NULL,
+                 total_bytes     INTEGER NOT NULL,
+                 total_allocated INTEGER NOT NULL DEFAULT 0,
+                 error_count     INTEGER NOT NULL,
+                 scan_options    TEXT
+             );
+             CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 allocated   INTEGER NOT NULL DEFAULT 0,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER,
+                 sid         TEXT
+             );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, total_allocated, error_count)
+             VALUES (1, '/data', 1, NULL, 'test', 0, 1, 10, 10, 0);
+             INSERT INTO entry (snapshot_id, path, kind, size, allocated, sid)
+                  VALUES (1, 'old.bin', 0, 10, 10, 'S-1-5-21-1');
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+
+        ensure_schema(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(has_entry_column(&conn, "file_id").unwrap());
+        let meta = read_snapshot(&conn, Some(1)).unwrap();
+        assert_eq!(meta.ntfs_state, None);
+        let file_id: Option<String> = conn
+            .query_row("SELECT file_id FROM entry WHERE path = 'old.bin'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(file_id, None);
     }
 
     #[test]
