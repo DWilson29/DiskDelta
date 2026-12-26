@@ -58,6 +58,12 @@ pub struct ScanOptions {
     /// scan of `/data` does not silently absorb `/proc`, network mounts, or
     /// removable media.
     pub cross_mounts: bool,
+    /// Opt in to the Windows NTFS MFT fast path.
+    pub ntfs: bool,
+    /// Apply the USN journal delta on top of the previous fast-path snapshot.
+    pub ntfs_incremental: bool,
+    /// Read a raw NTFS image file instead of a live Windows volume.
+    pub ntfs_image: Option<PathBuf>,
 }
 
 impl ScanOptions {
@@ -69,6 +75,9 @@ impl ScanOptions {
             batch_size: DEFAULT_BATCH_SIZE,
             excludes: Vec::new(),
             cross_mounts: false,
+            ntfs: false,
+            ntfs_incremental: false,
+            ntfs_image: None,
         }
     }
 }
@@ -93,16 +102,17 @@ pub struct ScanStats {
     pub peak_rss_bytes: Option<u64>,
 }
 
-struct Entry {
-    rel_path: String,
-    kind: i64,
-    size: u64,
-    allocated: u64,
-    mtime: Option<i64>,
-    atime: Option<i64>,
-    uid: Option<u32>,
-    gid: Option<u32>,
-    sid: Option<String>,
+pub(crate) struct Entry {
+    pub(crate) rel_path: String,
+    pub(crate) kind: i64,
+    pub(crate) size: u64,
+    pub(crate) allocated: u64,
+    pub(crate) mtime: Option<i64>,
+    pub(crate) atime: Option<i64>,
+    pub(crate) uid: Option<u32>,
+    pub(crate) gid: Option<u32>,
+    pub(crate) sid: Option<String>,
+    pub(crate) file_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -150,11 +160,11 @@ struct EntryState {
 }
 
 #[derive(Debug, Default)]
-struct ScanCounters {
-    errors: u64,
-    hardlinks: u64,
-    mount_points_skipped: u64,
-    cycles_skipped: u64,
+pub(crate) struct ScanCounters {
+    pub(crate) errors: u64,
+    pub(crate) hardlinks: u64,
+    pub(crate) mount_points_skipped: u64,
+    pub(crate) cycles_skipped: u64,
 }
 
 enum WriterMsg {
@@ -178,6 +188,92 @@ struct WalkConfig {
 
 /// Scan `options.root` and append a snapshot to `options.db_path`.
 pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
+    validate_scan_options(options)?;
+
+    // If the database lives inside the scanned tree, the walk would otherwise
+    // include the database, WAL, SHM, and journal files. Skip just those paths.
+    let root_abs = fs::canonicalize(&options.root)?;
+    let db_abs = absolute_db_path(&options.db_path)?;
+    let skip_paths = database_paths_to_skip(&root_abs, &db_abs);
+
+    scan_stream(options, None, |emit| {
+        let walker = build_walker(
+            &options.root,
+            &options.excludes,
+            options.cross_mounts,
+            options.threads,
+        )?;
+        let mut counters = ScanCounters::default();
+        // Only hardlinked entries need to be tracked. Most files have `nlink == 1`
+        // and therefore never enter this set, keeping memory proportional to the
+        // number of hardlinks rather than the number of files.
+        let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+
+        for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    counters.errors += 1;
+                    eprintln!("warning: {err}");
+                    continue;
+                }
+            };
+
+            let path = entry.path();
+            if should_skip(&path, &options.root, &skip_paths) {
+                continue;
+            }
+
+            // jwalk records a failed `read_dir` on the directory entry itself
+            // instead of yielding a separate error item.
+            let read_children_error =
+                entry.read_children_error.as_ref().map(|err| err.to_string());
+            let state = entry.client_state;
+
+            if let Some(err) = read_children_error {
+                counters.errors += 1;
+                eprintln!("warning: {err}");
+            }
+
+            if let Some(err) = state.error {
+                counters.errors += 1;
+                eprintln!("warning: {}: {err}", path.display());
+                continue;
+            }
+
+            let Some(meta) = state.meta else {
+                counters.errors += 1;
+                eprintln!("warning: {}: no metadata available", path.display());
+                continue;
+            };
+
+            if state.pruned_mount {
+                counters.mount_points_skipped += 1;
+            }
+            if state.pruned_cycle {
+                counters.cycles_skipped += 1;
+            }
+
+            let (size, allocated) = dedup_hardlink(&meta, &mut seen_inodes, &mut counters);
+
+            emit(Entry {
+                rel_path: relative_path(&options.root, &path),
+                kind: meta.kind,
+                size,
+                allocated,
+                mtime: meta.mtime,
+                atime: meta.atime,
+                uid: meta.uid,
+                gid: meta.gid,
+                sid: meta.sid,
+                file_id: None,
+            })?;
+        }
+        Ok(counters)
+    })
+}
+
+fn validate_scan_options(options: &ScanOptions) -> Result<()> {
     if options.batch_size == 0 {
         return Err("batch size must be greater than zero".into());
     }
@@ -188,24 +284,35 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
         )
         .into());
     }
+    Ok(())
+}
 
-    // If the database lives inside the scanned tree, the walk would otherwise
-    // include the database, WAL, SHM, and journal files. Skip just those paths.
-    let root_abs = fs::canonicalize(&options.root)?;
-    let db_abs = absolute_db_path(&options.db_path)?;
-    let skip_paths = database_paths_to_skip(&root_abs, &db_abs);
+/// Stream entries from any scan source into the snapshot writer. The portable
+/// walker and the NTFS MFT reader share this bounded queue and writer thread.
+pub(crate) fn scan_stream<F>(
+    options: &ScanOptions,
+    ntfs_state: Option<&str>,
+    produce: F,
+) -> Result<ScanStats>
+where
+    F: FnOnce(&mut dyn FnMut(Entry) -> Result<()>) -> Result<ScanCounters>,
+{
+    validate_scan_options(options)?;
 
     let started = Instant::now();
     let scanned_at = unix_now();
     let (sender, receiver) = sync_channel(WRITER_QUEUE_DEPTH);
     let db_path = options.db_path.clone();
     let root_text = options.root.to_string_lossy().into_owned();
-    let scan_options = store::encode_scan_options(
+    let scan_options = store::encode_scan_options_ext(
         options.threads,
         options.batch_size,
         &options.excludes,
         options.cross_mounts,
+        options.ntfs,
+        options.ntfs_incremental,
     );
+    let state_text = ntfs_state.map(str::to_string);
 
     let writer = thread::Builder::new()
         .name("diskdelta-writer".to_string())
@@ -215,92 +322,38 @@ pub fn scan(options: &ScanOptions) -> Result<ScanStats> {
                 &root_text,
                 scanned_at,
                 &scan_options,
+                state_text.as_deref(),
                 receiver,
                 started,
             )
         })?;
 
-    let walker = build_walker(
-        &options.root,
-        &options.excludes,
-        options.cross_mounts,
-        options.threads,
-    )?;
-
-    let mut counters = ScanCounters::default();
     let mut batch = Vec::with_capacity(options.batch_size);
-    // Only hardlinked entries need to be tracked. Most files have `nlink == 1`
-    // and therefore never enter this set, keeping memory proportional to the
-    // number of hardlinks rather than the number of files.
-    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let batch_size = options.batch_size;
     let mut send_error: Option<crate::Error> = None;
-
-    for entry in walker {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                counters.errors += 1;
-                eprintln!("warning: {err}");
-                continue;
+    let outcome = {
+        let mut emit = |entry: Entry| -> Result<()> {
+            batch.push(entry);
+            if batch.len() >= batch_size {
+                let full = std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
+                if let Err(err) = send_batch(&sender, full) {
+                    send_error = Some(err);
+                    return Err("snapshot writer stopped before the scan finished".into());
+                }
             }
+            Ok(())
         };
+        produce(&mut emit)
+    };
 
-        let path = entry.path();
-        if should_skip(&path, &options.root, &skip_paths) {
-            continue;
+    let counters = match outcome {
+        Ok(counters) => counters,
+        Err(err) => {
+            drop(sender);
+            let _ = writer.join();
+            return Err(err);
         }
-
-        // jwalk records a failed `read_dir` on the directory entry itself
-        // instead of yielding a separate error item.
-        let read_children_error = entry.read_children_error.as_ref().map(|err| err.to_string());
-        let state = entry.client_state;
-
-        if let Some(err) = read_children_error {
-            counters.errors += 1;
-            eprintln!("warning: {err}");
-        }
-
-        if let Some(err) = state.error {
-            counters.errors += 1;
-            eprintln!("warning: {}: {err}", path.display());
-            continue;
-        }
-
-        let Some(meta) = state.meta else {
-            counters.errors += 1;
-            eprintln!("warning: {}: no metadata available", path.display());
-            continue;
-        };
-
-        if state.pruned_mount {
-            counters.mount_points_skipped += 1;
-        }
-        if state.pruned_cycle {
-            counters.cycles_skipped += 1;
-        }
-
-        let (size, allocated) = dedup_hardlink(&meta, &mut seen_inodes, &mut counters);
-
-        batch.push(Entry {
-            rel_path: relative_path(&options.root, &path),
-            kind: meta.kind,
-            size,
-            allocated,
-            mtime: meta.mtime,
-            atime: meta.atime,
-            uid: meta.uid,
-            gid: meta.gid,
-            sid: meta.sid,
-        });
-
-        if batch.len() >= options.batch_size {
-            let full = std::mem::replace(&mut batch, Vec::with_capacity(options.batch_size));
-            if let Err(err) = send_batch(&sender, full) {
-                send_error = Some(err);
-                break;
-            }
-        }
-    }
+    };
 
     if send_error.is_none() && !batch.is_empty() {
         if let Err(err) = send_batch(&sender, batch) {
@@ -342,6 +395,7 @@ fn writer_loop(
     root: &str,
     scanned_at: i64,
     scan_options: &str,
+    ntfs_state: Option<&str>,
     receiver: Receiver<WriterMsg>,
     started: Instant,
 ) -> Result<ScanStats> {
@@ -359,6 +413,7 @@ fn writer_loop(
             host: host.as_deref(),
             tool_version: env!("CARGO_PKG_VERSION"),
             scan_options: Some(scan_options),
+            ntfs_state,
         },
     )?;
 
@@ -371,8 +426,8 @@ fn writer_loop(
     {
         let mut insert = transaction.prepare(
             "INSERT INTO entry
-                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid, file_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
 
         while let Ok(message) = receiver.recv() {
@@ -390,6 +445,7 @@ fn writer_loop(
                             entry.uid,
                             entry.gid,
                             entry.sid,
+                            entry.file_id,
                         ])?;
                         entries += 1;
                         total_bytes = total_bytes.saturating_add(entry.size);
