@@ -3,6 +3,7 @@ name = "diskdelta"
 version = "0.1.0"
 edition = "2021"
 description = "Fast filesystem snapshots that answer what grew, what is stale, and who owns it."
+license = "GPL-3.0-only"
 
 [dependencies]
 jwalk = "0.8"

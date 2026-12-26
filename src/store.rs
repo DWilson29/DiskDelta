@@ -727,6 +727,141 @@ mod tests {
         assert_eq!(rollup_rows, 4);
     }
 
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize
+        }
+    }
+
+    #[test]
+    fn rollups_match_reference_aggregation_for_random_trees() {
+        let conn = make_db();
+        let mut rng = Lcg(0x5eed_1234);
+
+        for case in 0..40 {
+            let mut dirs = vec![".".to_string()];
+            let dir_count = 1 + rng.next() % 12;
+            for index in 1..=dir_count {
+                let parent = dirs[rng.next() % dirs.len()].clone();
+                let name = format!("d{index}");
+                let path = if parent == "." {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                dirs.push(path);
+            }
+
+            let mut entries: Vec<(String, i64, i64)> = dirs
+                .iter()
+                .map(|dir| (dir.clone(), KIND_DIR, 64 + (rng.next() % 64) as i64))
+                .collect();
+            let file_count = rng.next() % 30;
+            for index in 0..file_count {
+                let parent = &dirs[rng.next() % dirs.len()];
+                let path = if parent == "." {
+                    format!("f{index}.bin")
+                } else {
+                    format!("{parent}/f{index}.bin")
+                };
+                let kind = match rng.next() % 10 {
+                    0 => crate::KIND_SYMLINK,
+                    1 => crate::KIND_OTHER,
+                    _ => KIND_FILE,
+                };
+                let size = (rng.next() % 10_000) as i64;
+                entries.push((path, kind, size));
+            }
+
+            let mut own: HashMap<String, u64> =
+                dirs.iter().map(|dir| (dir.clone(), 0)).collect();
+            let mut own_files: HashMap<String, u64> =
+                dirs.iter().map(|dir| (dir.clone(), 0)).collect();
+            let mut own_file_bytes: HashMap<String, u64> =
+                dirs.iter().map(|dir| (dir.clone(), 0)).collect();
+            for (path, kind, size) in &entries {
+                let parent = crate::parent_dir(path).to_string();
+                *own.get_mut(&parent).unwrap() += *size as u64;
+                if *kind == KIND_FILE {
+                    *own_files.get_mut(&parent).unwrap() += 1;
+                    *own_file_bytes.get_mut(&parent).unwrap() += *size as u64;
+                }
+            }
+
+            let mut totals = own.clone();
+            let mut total_files = own_files.clone();
+            let mut ordered = dirs.clone();
+            ordered.sort_by_key(|path| std::cmp::Reverse(crate::path_depth(path)));
+            for dir in ordered {
+                if dir == "." {
+                    continue;
+                }
+                let parent = crate::parent_dir(&dir).to_string();
+                let bytes = totals[&dir];
+                let files = total_files[&dir];
+                *totals.get_mut(&parent).unwrap() += bytes;
+                *total_files.get_mut(&parent).unwrap() += files;
+            }
+
+            let tx = conn.unchecked_transaction().unwrap();
+            let id = insert_snapshot(&tx, &new_snapshot(None)).unwrap();
+            tx.commit().unwrap();
+            for (path, kind, size) in &entries {
+                insert_entry(&conn, id, path, *kind, *size);
+            }
+            let tx = conn.unchecked_transaction().unwrap();
+            write_directory_rollups(&tx, id).unwrap();
+            tx.commit().unwrap();
+
+            let sizes = load_dir_sizes(&conn, id).unwrap();
+            assert_eq!(sizes.own, own, "case {case}");
+            assert_eq!(sizes.totals, totals, "case {case}");
+            assert_eq!(sizes.own_files, own_files, "case {case}");
+            assert_eq!(sizes.total_files, total_files, "case {case}");
+            assert_eq!(sizes.own_file_bytes, own_file_bytes, "case {case}");
+
+            // The entry fallback must agree with the persisted rollups.
+            let fallback = load_dir_sizes_from_entries(&conn, id).unwrap();
+            assert_eq!(fallback.totals, sizes.totals, "case {case}");
+            assert_eq!(fallback.total_files, sizes.total_files, "case {case}");
+
+            let total_bytes: u64 = entries.iter().map(|(_, _, size)| *size as u64).sum();
+            let regular_bytes: u64 = entries
+                .iter()
+                .filter(|(_, kind, _)| *kind == KIND_FILE)
+                .map(|(_, _, size)| *size as u64)
+                .sum();
+            let regular_files = entries
+                .iter()
+                .filter(|(_, kind, _)| *kind == KIND_FILE)
+                .count() as u64;
+            assert_eq!(sizes.totals["."], total_bytes, "case {case}");
+            assert_eq!(sizes.total_files["."], regular_files, "case {case}");
+            assert_eq!(
+                sizes.own_file_bytes.values().sum::<u64>(),
+                regular_bytes,
+                "case {case}"
+            );
+            for dir in &dirs {
+                assert!(sizes.totals[dir] >= sizes.own[dir], "case {case} dir {dir}");
+            }
+            let rollup_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM directory_rollup WHERE snapshot_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rollup_rows as usize, dirs.len(), "case {case}");
+        }
+    }
+
     #[test]
     fn scan_options_are_serialized_as_escaped_json() {
         let options = encode_scan_options(

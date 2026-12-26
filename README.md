@@ -26,6 +26,63 @@ relay webhook, delivered from `baseline`, `alert`, or `watch`. Retention is impl
 prunes snapshots by age, by count, or by thinning older history to daily and weekly buckets. The
 unattended week-long validation run is still open.
 
+<<<<<<< Updated upstream
+=======
+**Stage 5 NTFS fast path** is implemented as an opt-in Windows acceleration plus a cross-platform
+raw-image reader used for fixture tests. Full scans parse the NTFS MFT directly and rebuild paths
+from parent references; incremental scans replay the USN journal since the previous snapshot and
+fall back to a full MFT scan on journal id changes, wrap-around, or incompatible checkpoints.
+Without elevation or on non-NTFS filesystems, `--ntfs` warns and uses the portable scanner.
+`--ntfs-image` scans a raw NTFS image on any platform. The live Windows-volume validation and
+benchmark exit criterion has not been run on this host.
+
+**Stage 6 release polish** covers testing, documentation, and contribution material: randomized
+property tests for directory aggregation, an end-to-end test that generates a synthetic tree,
+scans it, mutates it, and checks the diff, the architecture and benchmark methodology notes below,
+a storage-format decision record in [docs/storage-format.md](docs/storage-format.md), and
+[CONTRIBUTING.md](CONTRIBUTING.md). The CI release workflow builds prebuilt archives for Linux,
+macOS, and Windows; `cargo install --path .` works from a checkout.
+
+## Quick start
+
+This capture was produced with the release binary on macOS against a generated tree:
+
+```console
+$ diskdelta gen demo --files 500 --depth 4 --seed 42 --max-size 1048576
+generated 500 files in 10 directories (89.9 MB) in 0.05s
+$ diskdelta scan demo --out snapshots.db
+snapshot #1 written to snapshots.db
+  entries:   510
+  bytes:     89.9 MB (94275758 bytes)
+  allocated: 0 B (0 bytes on disk)
+  errors:    0
+  elapsed:   0.01s (53980 entries/s)
+  db size:   76.0 KB (153 bytes/entry)
+  peak RSS:  3.6 MB
+# Grow one file, add a directory and a file, then scan again:
+$ head -c 131072 /dev/zero >> "$(find demo -type f | sort | head -1)"
+$ mkdir -p demo/reports && head -c 65536 /dev/zero > demo/reports/q4.bin
+$ diskdelta scan demo --out snapshots.db
+snapshot #2 written to snapshots.db
+  entries:   512
+  bytes:     90.1 MB (94472494 bytes)
+  allocated: 260.0 KB (266240 bytes on disk)
+  errors:    0
+  elapsed:   0.01s (73260 entries/s)
+  db size:   128.0 KB (256 bytes/entry)
+  peak RSS:  3.6 MB
+$ diskdelta diff snapshots.db snapshots.db --old-id 1 --new-id 2
+old: snapshot #1  root=demo  scanned_at=1798259538
+new: snapshot #2  root=demo  scanned_at=1798259539
+total: 89.9 MB -> 90.1 MB (+192.1 KB)
+
+   +192.1 KB  .  (89.9 MB -> 90.1 MB)
+     +128.0 KB  d000001  (18.6 MB -> 18.7 MB)
+       +128.0 KB  d000009  (6.2 MB -> 6.3 MB)
+      +64.0 KB  reports  (0 B -> 64.0 KB)
+```
+
+>>>>>>> Stashed changes
 ## Build
 
 ```sh
@@ -555,6 +612,32 @@ generator as a user that can do so; the scanner records whatever UID/GID the fil
 - If the database lives inside the scanned tree, the database, WAL, SHM, and journal files are
   skipped.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["diskdelta CLI<br/>parse args + dispatch"] --> Scan["scanner<br/>jwalk/rayon walk, excludes, hardlink dedup"]
+    CLI --> NTFS["ntfs<br/>MFT + USN journal fast path (Windows)"]
+    Scan -->|"bounded sync_channel<br/>16 batches x 2048 entries"| Writer["writer thread<br/>SQLite transaction"]
+    NTFS -->|"same batched writer"| Writer
+    Writer --> DB[("SQLite snapshot.db<br/>snapshot / entry / directory_rollup")]
+    DB --> Diff["diff<br/>rollups, moves, tree/CSV"]
+    DB --> Stale["stale<br/>owners, teams, atime check"]
+    DB --> Baseline["baseline<br/>rolling growth rates"]
+    DB --> Alerts["alerts<br/>webhook / Slack / email"]
+    DB --> Retention["retention<br/>age / count / thinning"]
+    Baseline --> Alerts
+    Schedule["schedule + watch"] --> Scan
+    Synth["gen<br/>synthetic tree"] --> Scan
+    Store["store<br/>schema, migrations, rollups"] --- DB
+    Owners["owners<br/>UID/GID/SID cache, LDAP, team map"] --- Stale
+    Owners --- Baseline
+```
+
+The scanner and NTFS reader share the same streaming writer, schema, and rollup builder. Reports
+and diffs are read-only over the snapshot database, so they can run while another scan appends a
+new snapshot. See [docs/storage-format.md](docs/storage-format.md) for the storage decision.
+
 ## Snapshot format
 
 Each `scan --out` appends one row to `snapshot`, one row per filesystem entry to `entry`, and
@@ -684,7 +767,60 @@ Coverage includes:
 - baseline rolling-average growth rates, window limits, multiplier thresholds, minimum-growth
   noise suppression, directory and owner grouping, CSV output, and insufficient-history errors;
 - alert payload generation, URL parsing, HTTP delivery success/failure handling, Slack and email
+<<<<<<< Updated upstream
   wrapper payloads, minimum-growth suppression, and CLI delivery through `baseline` and `alert`.
+=======
+  wrapper payloads, minimum-growth suppression, and CLI delivery through `baseline` and `alert`;
+- NTFS boot-sector parsing, data run decoding, MFT fixups, resident and non-resident attributes,
+  extension-record merging, DOS-name filtering, deleted-record skipping, SID parsing, path
+  reconstruction, root rebasing, excludes, and hardlink dedup;
+- USN v2/v3 record parsing, incremental create/rename/delete replay, journal checkpoint state,
+  and fallback on a changed journal id;
+- end-to-end `scan --ntfs-image` snapshots, subdirectory rebasing, clear image errors, and
+  graceful `--ntfs` fallback to the portable scanner;
+- randomized property tests checking that SQLite rollups and the entry-aggregation fallback match
+  an independent reference aggregation, including empty directories, symlinks, special files, and
+  file counts;
+- an end-to-end generated-tree test that scans a deterministic synthetic tree, mutates it, scans
+  again, and checks both the library diff and the `diff` CLI output.
+
+The suite runs on Linux, macOS, and Windows in CI with `cargo build --locked --all-targets` and
+`cargo test --locked`.
+
+## Benchmark methodology
+
+Benchmarks are meant to be reproducible rather than a headline number. The fixture is generated
+with a fixed seed, and every run records the tool version and machine:
+
+```sh
+cargo build --release
+diskdelta gen /tmp/diskdelta-bench --files 1000000 --depth 6 --seed 42
+/usr/bin/time -v ./target/release/diskdelta scan /tmp/diskdelta-bench --out /tmp/bench.db
+/usr/bin/time -v ./target/release/diskdelta scan /tmp/diskdelta-bench --out /tmp/bench.db
+./target/release/diskdelta diff /tmp/bench.db /tmp/bench.db --old-id 1 --new-id 2
+```
+
+On macOS `/usr/bin/time -l` reports peak RSS instead of `-v`. Measure and report:
+
+- **Throughput:** entries/s and apparent bytes/s from the scan summary, with thread count,
+  batch size, excludes, and whether `--cross-mounts` was set.
+- **Database cost:** bytes per entry and total DB size after one snapshot, then after a second
+  snapshot so history overhead is visible; keep the database outside the scanned tree.
+- **Memory:** peak RSS from the summary or `/usr/bin/time`; the streaming design should keep this
+  roughly flat as the file count grows.
+- **Diff and report time:** wall time for `diff`, `stale`, and `baseline` separately from scan.
+- **Cache state:** state whether the tree and database were cold or warm. On Linux drop caches
+  with `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches` before a cold run; on macOS and
+  Windows report that a true cold-cache drop was not performed. Run each case at least three
+  times and report the median, not the best run.
+- **Real-world caveat:** `gen` sizes files with `set_len`, so it exercises metadata scanning and
+  SQLite writes, not data-block allocation. Treat synthetic throughput as a scanner ceiling and
+  validate on a real share when possible. NTFS fast-path benchmarks must name the volume, whether
+  it was elevated, and compare against the portable scanner on the same volume.
+
+Recorded storage numbers and the SQLite-versus-alternatives decision are in
+[docs/storage-format.md](docs/storage-format.md). The 10M/50M-file validation runs are still open.
+>>>>>>> Stashed changes
 
 ## Stage 2 implementations
 
@@ -713,10 +849,10 @@ Snapshot format and diff engine, from the rest of Stage 2:
 
 Still open in Stage 1/Stage 2 outside these implementations:
 
-- **Storage-format decision.** SQLite is the current store. The roadmap calls for a benchmark
-  against Parquet + DuckDB on a 10M-file tree, then a written decision with measured write
-  throughput, bytes per million files, diff time, and multi-snapshot query behavior. That
-  comparison and write-up have not been done yet.
+- **Storage-format decision.** SQLite is the chosen store; the decision, alternatives, measured
+  20k-entry storage numbers, and revisit triggers are written up in
+  [docs/storage-format.md](docs/storage-format.md). The head-to-head benchmark against
+  Parquet + DuckDB on a 10M-file tree has not been run.
 - **Scale validation.** The design is bounded-memory, but this build has been sanity-checked on
   small fixtures, not yet on 10M or 50M trees.
 - **Synthetic ownership.** The generator creates files as the current user; varied ownership
@@ -790,3 +926,16 @@ Still open in Stage 4:
 - `stale` counts regular files only; symlinks and special files are not included in reclaimable
   capacity. Unresolved owners stay visible under their numeric identity rather than being dropped
   or silently merged into another group.
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the build and test
+commands, cross-platform requirements, and review expectations. In short: run
+`cargo test --locked` on Linux, macOS, and Windows where possible, keep path/ownership/process
+assumptions portable, and add a test for behavior changes.
+
+## License
+
+DiskDelta is licensed under the GNU General Public License, version 3 only
+(`GPL-3.0-only`). See [LICENSE](LICENSE). By contributing, you agree that your contributions are
+licensed under the same terms.
