@@ -14,6 +14,8 @@
 //! the entry's file name at any depth, so `*.tmp` skips temp files anywhere and
 //! `node_modules` skips every directory with that name.
 
+use std::cell::RefCell;
+
 #[derive(Debug, Clone)]
 pub struct GlobSet {
     patterns: Vec<Glob>,
@@ -44,11 +46,27 @@ impl GlobSet {
         let path = if path.is_empty() { "." } else { path };
         let name = path.rsplit('/').next().unwrap_or(path);
 
-        self.patterns.iter().any(|glob| {
-            let candidate = if glob.has_slash { path } else { name };
-            glob.matches(candidate)
+        MATCH_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            self.patterns.iter().any(|glob| {
+                let candidate = if glob.has_slash { path } else { name };
+                glob.matches(candidate, &mut scratch)
+            })
         })
     }
+}
+
+/// Reusable per-thread buffers for glob matching. The patterns themselves are
+/// precompiled once; only the text and DP rows are reused across evaluations.
+#[derive(Debug, Default)]
+struct MatchScratch {
+    chars: Vec<char>,
+    plus1: Vec<bool>,
+    current: Vec<bool>,
+}
+
+thread_local! {
+    static MATCH_SCRATCH: RefCell<MatchScratch> = RefCell::new(MatchScratch::default());
 }
 
 #[derive(Debug, Clone)]
@@ -147,16 +165,47 @@ impl Glob {
     }
 
     /// Match a path with a bottom-up dynamic program. This avoids pathological
-    /// backtracking on patterns with several `*` tokens.
-    fn matches(&self, text: &str) -> bool {
-        let text: Vec<char> = text.chars().collect();
-        let width = text.len() + 1;
+    /// backtracking on patterns with several `*` tokens. ASCII paths are read
+    /// directly from bytes; non-ASCII paths use the reusable scratch char
+    /// buffer. DP rows are reused too, so matching performs no per-pattern
+    /// allocations.
+    fn matches(&self, text: &str, scratch: &mut MatchScratch) -> bool {
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            self.match_cells(
+                bytes.len(),
+                |index| char::from(bytes[index]),
+                &mut scratch.plus1,
+                &mut scratch.current,
+            )
+        } else {
+            scratch.chars.clear();
+            scratch.chars.extend(text.chars());
+            let MatchScratch {
+                chars,
+                plus1,
+                current,
+            } = scratch;
+            self.match_cells(chars.len(), |index| chars[index], plus1, current)
+        }
+    }
+
+    fn match_cells<F: Fn(usize) -> char>(
+        &self,
+        len: usize,
+        at: F,
+        plus1: &mut Vec<bool>,
+        current: &mut Vec<bool>,
+    ) -> bool {
+        let width = len + 1;
         let height = self.tokens.len();
 
         // `plus1` is dp[token + 1]; the current row is built from it.
-        let mut plus1 = vec![false; width];
+        plus1.clear();
+        plus1.resize(width, false);
+        current.clear();
+        current.resize(width, false);
         plus1[width - 1] = true;
-        let mut current = vec![false; width];
 
         for token_index in (0..height).rev() {
             if matches!(self.tokens[token_index], Token::DoubleStarSlash) {
@@ -166,9 +215,9 @@ impl Glob {
                 // alive, and a `/` moves back to the top-level state at the
                 // next position (which may stop or consume another segment).
                 let mut segment = false;
-                for text_index in (0..=text.len()).rev() {
-                    let consuming = text_index < text.len()
-                        && if text[text_index] == '/' {
+                for text_index in (0..=len).rev() {
+                    let consuming = text_index < len
+                        && if at(text_index) == '/' {
                             current[text_index + 1]
                         } else {
                             segment
@@ -177,36 +226,34 @@ impl Glob {
                     segment = consuming;
                 }
             } else {
-                for text_index in (0..=text.len()).rev() {
+                for text_index in (0..=len).rev() {
                     current[text_index] = match &self.tokens[token_index] {
                         Token::Literal(expected) => {
-                            text_index < text.len()
-                                && text[text_index] == *expected
+                            text_index < len
+                                && at(text_index) == *expected
                                 && plus1[text_index + 1]
                         }
                         Token::AnyChar => {
-                            text_index < text.len()
-                                && text[text_index] != '/'
-                                && plus1[text_index + 1]
+                            text_index < len && at(text_index) != '/' && plus1[text_index + 1]
                         }
                         Token::Star => {
                             plus1[text_index]
-                                || (text_index < text.len()
-                                    && text[text_index] != '/'
+                                || (text_index < len
+                                    && at(text_index) != '/'
                                     && current[text_index + 1])
                         }
                         Token::DoubleStar => {
-                            plus1[text_index]
-                                || (text_index < text.len() && current[text_index + 1])
+                            plus1[text_index] || (text_index < len && current[text_index + 1])
                         }
                         Token::DoubleStarSlash => unreachable!(),
                         Token::Class { negated, ranges } => {
-                            if text_index >= text.len() || text[text_index] == '/' {
+                            if text_index >= len || at(text_index) == '/' {
                                 false
                             } else {
-                                let member = ranges.iter().any(|(low, high)| {
-                                    *low <= text[text_index] && text[text_index] <= *high
-                                });
+                                let ch = at(text_index);
+                                let member = ranges
+                                    .iter()
+                                    .any(|(low, high)| *low <= ch && ch <= *high);
                                 (member != *negated) && plus1[text_index + 1]
                             }
                         }
@@ -215,8 +262,7 @@ impl Glob {
             }
 
             // Shift the lookahead row: plus1 <- current.
-            std::mem::swap(&mut plus1, &mut current);
-            current.fill(false);
+            std::mem::swap(plus1, current);
         }
 
         plus1[0]
@@ -334,6 +380,16 @@ mod tests {
         let set = globs(&[r"literal\*name"]);
         assert!(set.is_match("literal*name"));
         assert!(!set.is_match("literalXname"));
+    }
+
+    #[test]
+    fn unicode_paths_preserve_char_semantics() {
+        let set = globs(&["caf?.txt", "*é*", "[α-ω]"]);
+        assert!(set.is_match("café.txt"));
+        assert!(!set.is_match("cafee.txt"));
+        assert!(set.is_match("x/é.txt"));
+        assert!(set.is_match("δ"));
+        assert!(!set.is_match("a"));
     }
 
     #[test]

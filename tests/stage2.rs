@@ -269,3 +269,39 @@ fn permission_denied_is_counted_not_fatal() {
     assert!(path_exists(&db, "ok.bin"));
     assert!(path_exists(&db, "locked"));
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_names_get_distinct_lossless_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = TempDir::new("non-utf8");
+    let root = temp.path().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    if let Err(err) = fs::write(root.join(OsStr::from_bytes(b"bad-\xff")), b"a") {
+        // Some filesystems (for example APFS) reject non-UTF-8 names.
+        eprintln!("skipping non-UTF-8 path test: {err}");
+        return;
+    }
+    fs::write(root.join(OsStr::from_bytes(b"bad-\xfe")), b"b").unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"bad-%FF")), b"c").unwrap();
+
+    let db = temp.path().join("snap.db");
+    scanner::scan(&scan_options(&root, &db)).unwrap();
+
+    assert!(path_exists(&db, "bad-%FF"));
+    assert!(path_exists(&db, "bad-%FE"));
+    assert!(path_exists(&db, "bad-%25FF"));
+
+    let connection = store::open_read(&db).unwrap();
+    let meta = store::read_snapshot(&connection, None).unwrap();
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM entry WHERE snapshot_id = ?1 AND kind = 0",
+            [meta.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 3, "all three distinct files must be stored");
+}

@@ -125,19 +125,38 @@ pub fn plan(conn: &Connection, options: &RetentionOptions, now: i64) -> Result<R
     Ok(RetentionPlan { snapshots, remove })
 }
 
-/// Delete the planned snapshots in one transaction. Entries and directory
-/// rollups are removed by the schema's `ON DELETE CASCADE`.
+/// Delete the planned snapshots in one transaction.
+///
+/// Legacy databases have an `entry` table without `ON DELETE CASCADE`, so the
+/// child rows are also deleted explicitly rather than relying on foreign keys.
 pub fn apply(conn: &mut Connection, remove: &[SnapshotPoint]) -> Result<usize> {
     // Cascade deletes depend on this pragma, and a caller that opened the
     // database for writing may not have enabled it.
     conn.pragma_update(None, "foreign_keys", true)?;
+    let has_rollups = table_exists(conn, "directory_rollup")?;
     let tx = conn.transaction()?;
     let mut deleted = 0;
     for point in remove {
+        tx.execute("DELETE FROM entry WHERE snapshot_id = ?1", [point.id])?;
+        if has_rollups {
+            tx.execute(
+                "DELETE FROM directory_rollup WHERE snapshot_id = ?1",
+                [point.id],
+            )?;
+        }
         deleted += tx.execute("DELETE FROM snapshot WHERE id = ?1", [point.id])?;
     }
     tx.commit()?;
     Ok(deleted)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [name],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 fn load_snapshots(conn: &Connection) -> Result<Vec<SnapshotPoint>> {
@@ -295,6 +314,68 @@ mod tests {
             .query_row("SELECT id FROM snapshot", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining, 2);
+    }
+
+    #[test]
+    fn apply_deletes_entries_from_legacy_tables_without_foreign_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id           INTEGER PRIMARY KEY,
+                 root         TEXT NOT NULL,
+                 scanned_at   INTEGER NOT NULL,
+                 host         TEXT,
+                 tool_version TEXT NOT NULL,
+                 duration_ms  INTEGER NOT NULL,
+                 entry_count  INTEGER NOT NULL,
+                 total_bytes  INTEGER NOT NULL,
+                 error_count  INTEGER NOT NULL
+             );
+             CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER
+             );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, error_count)
+             VALUES (1, '/data', 1000, NULL, 'test', 0, 1, 10, 0),
+                    (2, '/data', 2000, NULL, 'test', 0, 1, 20, 0);
+             INSERT INTO entry (snapshot_id, path, kind, size)
+             VALUES (1, 'old.bin', 0, 10), (2, 'new.bin', 0, 20);",
+        )
+        .unwrap();
+
+        let removed = apply(
+            &mut conn,
+            &[SnapshotPoint {
+                id: 1,
+                scanned_at: 1000,
+            }],
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        let old_entries: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry WHERE snapshot_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_entries, 0);
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entry WHERE snapshot_id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 
     #[test]

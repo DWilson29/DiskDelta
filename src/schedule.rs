@@ -6,6 +6,7 @@
 //! and Windows Task Scheduler from one job description.
 
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 
 use crate::{unix_now, Result};
@@ -182,26 +183,100 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 /// Validate an explicit cron expression: five whitespace-separated fields or a
-/// single `@macro` such as `@daily`.
+/// single documented `@macro` such as `@daily`.
 pub fn validate_cron_expression(expression: &str) -> Result<String> {
+    reject_control_chars("cron expression", expression)?;
     let trimmed = expression.trim();
     if trimmed.is_empty() {
         return Err("cron expression must not be empty".into());
     }
     if trimmed.starts_with('@') {
-        if trimmed.split_whitespace().count() == 1 {
+        const MACROS: [&str; 8] = [
+            "@reboot", "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight",
+            "@hourly",
+        ];
+        if MACROS.contains(&trimmed) {
             return Ok(trimmed.to_string());
         }
-        return Err("cron @macro must not contain spaces".into());
-    }
-    let fields = trimmed.split_whitespace().count();
-    if fields != 5 {
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err("cron @macro must not contain spaces".into());
+        }
         return Err(format!(
-            "cron expression must have five fields (got {fields}): minute hour day month weekday"
+            "unknown cron macro '{trimmed}' (use @reboot, @yearly, @annually, @monthly, @weekly, @daily, @midnight, or @hourly)"
         )
         .into());
     }
-    Ok(trimmed.to_string())
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(format!(
+            "cron expression must have five fields (got {}): minute hour day month weekday",
+            fields.len()
+        )
+        .into());
+    }
+    let bounds = [
+        ("minute", 0, 59),
+        ("hour", 0, 23),
+        ("day", 1, 31),
+        ("month", 1, 12),
+        ("weekday", 0, 7),
+    ];
+    for (field, (name, min, max)) in fields.iter().zip(bounds) {
+        validate_cron_field(field, name, min, max)?;
+    }
+    Ok(fields.join(" "))
+}
+
+fn validate_cron_field(field: &str, name: &str, min: u32, max: u32) -> Result<()> {
+    if field.is_empty() {
+        return Err(format!("cron {name} field must not be empty").into());
+    }
+    for item in field.split(',') {
+        let base = match item.split_once('/') {
+            Some((base, step)) => {
+                if step.contains('/') {
+                    return Err(format!("invalid cron {name} field '{field}'").into());
+                }
+                parse_cron_number(step)
+                    .filter(|value| *value > 0 && *value <= max)
+                    .ok_or_else(|| format!("invalid cron {name} step in '{field}'"))?;
+                base
+            }
+            None => item,
+        };
+        if base.is_empty() {
+            return Err(format!("invalid cron {name} field '{field}'").into());
+        }
+        if base == "*" {
+            continue;
+        }
+        if let Some((start, end)) = base.split_once('-') {
+            if end.contains('-') {
+                return Err(format!("invalid cron {name} field '{field}'").into());
+            }
+            let start = parse_cron_number(start)
+                .filter(|value| (min..=max).contains(value))
+                .ok_or_else(|| format!("invalid cron {name} range in '{field}'"))?;
+            let end = parse_cron_number(end)
+                .filter(|value| (min..=max).contains(value))
+                .ok_or_else(|| format!("invalid cron {name} range in '{field}'"))?;
+            if start > end {
+                return Err(format!("invalid cron {name} range in '{field}'").into());
+            }
+        } else {
+            parse_cron_number(base)
+                .filter(|value| (min..=max).contains(value))
+                .ok_or_else(|| format!("invalid cron {name} value in '{field}'"))?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_cron_number(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// Convert an interval to an exact cron expression where cron can represent it.
@@ -294,10 +369,10 @@ fn generate_cron(spec: &ScheduleSpec) -> Result<Vec<GeneratedFile>> {
         Some(seconds) => format!("every {}", format_duration(seconds)),
         None => "custom cron schedule".to_string(),
     };
-    let mut command = shell_quote(&spec.binary);
+    let mut command = shell_quote(&spec.binary)?;
     for arg in &spec.args {
         command.push(' ');
-        command.push_str(&shell_quote(arg));
+        command.push_str(&shell_quote(arg)?);
     }
 
     let contents = format!(
@@ -322,10 +397,10 @@ fn generate_systemd(spec: &ScheduleSpec) -> Result<Vec<GeneratedFile>> {
     let description = one_line(&spec.description).replace('%', "%%");
     let accuracy = if seconds < 60 { "1s" } else { "1min" };
 
-    let mut exec_start = systemd_quote(&spec.binary);
+    let mut exec_start = systemd_quote(&spec.binary)?;
     for arg in &spec.args {
         exec_start.push(' ');
-        exec_start.push_str(&systemd_quote(arg));
+        exec_start.push_str(&systemd_quote(arg)?);
     }
 
     let service = format!(
@@ -370,14 +445,16 @@ fn generate_task_scheduler(spec: &ScheduleSpec) -> Result<Vec<GeneratedFile>> {
         .interval_seconds
         .ok_or("Task Scheduler schedule requires an interval")?;
     let interval = iso_duration(seconds);
-    let description = xml_escape(&one_line(&spec.description));
+    reject_control_chars("Task Scheduler binary path", &spec.binary)?;
+    reject_control_chars("Task Scheduler description", &spec.description)?;
+    let description = xml_escape(&spec.description);
 
     let mut arguments = String::new();
     for (index, arg) in spec.args.iter().enumerate() {
         if index > 0 {
             arguments.push(' ');
         }
-        arguments.push_str(&windows_quote(arg));
+        arguments.push_str(&windows_quote(arg)?);
     }
 
     let contents = format!(
@@ -445,35 +522,57 @@ pub fn write_files(directory: &Path, files: &[GeneratedFile]) -> Result<Vec<std:
     let mut written = Vec::with_capacity(files.len());
     for file in files {
         let path = directory.join(&file.filename);
-        std::fs::write(&path, &file.contents)?;
+        let mut output = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{} already exists", path.display()).into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        output.write_all(file.contents.as_bytes())?;
         written.push(path);
     }
     Ok(written)
 }
 
+fn reject_control_chars(context: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("{context} must not contain control characters").into());
+    }
+    Ok(())
+}
+
 fn one_line(value: &str) -> String {
     value
         .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
 }
 
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
+fn shell_quote(value: &str) -> Result<String> {
+    reject_control_chars("cron command or argument", value)?;
+    let quoted = if !value.is_empty()
         && value.chars().all(|ch| {
-            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '=' | '+' | '@' | '%' | ',')
+            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '=' | '+' | '@' | ',')
         })
     {
         value.to_string()
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
-    }
+    };
+    // Cron treats unescaped '%' as newline/stdin even inside shell quotes.
+    Ok(quoted.replace('%', "\\%"))
 }
 
 /// Quote one argument for a systemd `ExecStart=` line. Systemd performs
 /// specifier (`%`) and environment (`$`) expansion inside unit files, so both
 /// are doubled before the usual double-quote escaping.
-fn systemd_quote(value: &str) -> String {
+fn systemd_quote(value: &str) -> Result<String> {
+    reject_control_chars("systemd command or argument", value)?;
     let mut escaped = String::with_capacity(value.len() + 2);
     for ch in value.chars() {
         match ch {
@@ -484,19 +583,20 @@ fn systemd_quote(value: &str) -> String {
             other => escaped.push(other),
         }
     }
-    format!("\"{escaped}\"")
+    Ok(format!("\"{escaped}\""))
 }
 
 /// Quote one argument using the Windows command-line parsing rules.
-fn windows_quote(value: &str) -> String {
+fn windows_quote(value: &str) -> Result<String> {
+    reject_control_chars("Task Scheduler argument", value)?;
     if value.is_empty() {
-        return "\"\"".to_string();
+        return Ok("\"\"".to_string());
     }
     if !value
         .chars()
         .any(|ch| ch == ' ' || ch == '\t' || ch == '"' || ch == '\n')
     {
-        return value.to_string();
+        return Ok(value.to_string());
     }
 
     let mut quoted = String::from("\"");
@@ -522,12 +622,22 @@ fn windows_quote(value: &str) -> String {
         quoted.push_str(&"\\".repeat(backslashes * 2));
     }
     quoted.push('"');
-    quoted
+    Ok(quoted)
+}
+
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
 }
 
 fn xml_escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
+        if !is_valid_xml_char(ch) {
+            continue;
+        }
         match ch {
             '&' => escaped.push_str("&amp;"),
             '<' => escaped.push_str("&lt;"),
@@ -728,6 +838,154 @@ mod tests {
         );
         assert!(xml.contains("<StartBoundary>"), "{xml}");
         assert!(xml.trim_end().ends_with("</Task>"), "{xml}");
+    }
+
+    #[test]
+    fn cron_escapes_percent_signs_and_rejects_control_characters() {
+        let mut job = spec(900);
+        job.args.push("100% done".to_string());
+        let files = generate(Scheduler::Cron, &job).unwrap();
+        assert!(
+            files[0].contents.contains("'100\\% done'"),
+            "{}",
+            files[0].contents
+        );
+        let line = files[0]
+            .contents
+            .lines()
+            .find(|line| line.starts_with("*/15"))
+            .unwrap();
+        assert!(!line.replace("\\%", "").contains('%'), "{line}");
+
+        for bad in ["line\nbreak", "line\rbreak", "line\u{1b}break"] {
+            let mut job = spec(900);
+            job.binary = format!("/usr/local/bin/{bad}");
+            assert!(generate(Scheduler::Cron, &job).is_err());
+            let mut job = spec(900);
+            job.args.push(bad.to_string());
+            assert!(generate(Scheduler::Cron, &job).is_err());
+        }
+
+        let mut job = spec(900);
+        job.description = "first\nsecond".to_string();
+        let files = generate(Scheduler::Cron, &job).unwrap();
+        assert_eq!(files[0].contents.lines().count(), 4, "{}", files[0].contents);
+    }
+
+    #[test]
+    fn cron_expression_validation_rejects_bad_fields_macros_and_controls() {
+        for expression in ["* * * * *", "30 2 * * *", "*/15 0-23 1,15 * 0", "0 0 * * 7"] {
+            assert!(validate_cron_expression(expression).is_ok(), "{expression}");
+        }
+        for macro_name in [
+            "@reboot",
+            "@yearly",
+            "@annually",
+            "@monthly",
+            "@weekly",
+            "@daily",
+            "@midnight",
+            "@hourly",
+        ] {
+            assert_eq!(validate_cron_expression(macro_name).unwrap(), macro_name);
+        }
+        for bad in [
+            "@evil",
+            "@daily extra",
+            "60 * * * *",
+            "0 24 * * *",
+            "0 0 0 * *",
+            "0 0 * 13 *",
+            "0 0 * * 8",
+            "* * * * ?",
+            "foo * * * *",
+            "* * * *",
+            "* * * * * *",
+            "* * * * *\nrm -rf /",
+            "30 2 * * *\r",
+            "30\t2 * * *",
+            "*/0 * * * *",
+            "1,,2 * * * *",
+            "5-1 * * * *",
+        ] {
+            assert!(validate_cron_expression(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn systemd_rejects_control_characters_and_keeps_escaping() {
+        let mut job = spec(3_600);
+        job.args.push("a$b\\c\"d".to_string());
+        let files = generate(Scheduler::Systemd, &job).unwrap();
+        assert!(
+            files[0].contents.contains("\"a$$b\\\\c\\\"d\""),
+            "{}",
+            files[0].contents
+        );
+
+        for bad in [
+            "line\n[Service]\nExecStart=/bin/evil",
+            "line\rbreak",
+            "tab\there",
+            "esc\u{1b}",
+        ] {
+            let mut job = spec(3_600);
+            job.binary = bad.to_string();
+            assert!(generate(Scheduler::Systemd, &job).is_err());
+            let mut job = spec(3_600);
+            job.args.push(bad.to_string());
+            assert!(generate(Scheduler::Systemd, &job).is_err());
+        }
+
+        let mut job = spec(3_600);
+        job.description = "first\nsecond".to_string();
+        let files = generate(Scheduler::Systemd, &job).unwrap();
+        assert!(!files[0].contents.contains("first\nsecond"));
+        assert!(files[0].contents.contains("Description=first second"));
+    }
+
+    #[test]
+    fn task_scheduler_rejects_control_characters() {
+        for bad in ["line\nbreak", "line\rbreak", "tab\there", "esc\u{1b}"] {
+            let mut job = spec(3_600);
+            job.binary = format!("C:\\DiskDelta\\{bad}.exe");
+            assert!(generate(Scheduler::TaskScheduler, &job).is_err());
+            let mut job = spec(3_600);
+            job.args = vec![bad.to_string()];
+            assert!(generate(Scheduler::TaskScheduler, &job).is_err());
+            let mut job = spec(3_600);
+            job.description = bad.to_string();
+            assert!(generate(Scheduler::TaskScheduler, &job).is_err());
+        }
+        assert_eq!(xml_escape("a\u{1}b&c"), "ab&amp;c");
+    }
+
+    #[test]
+    fn write_files_refuses_to_overwrite_existing_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "diskdelta-schedule-write-{}-{nanos}",
+            std::process::id()
+        ));
+        let files = vec![GeneratedFile {
+            filename: "job.cron".to_string(),
+            contents: "first\n".to_string(),
+        }];
+        let paths = write_files(&directory, &files).unwrap();
+        let err = write_files(
+            &directory,
+            &[GeneratedFile {
+                filename: "job.cron".to_string(),
+                contents: "second\n".to_string(),
+            }],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "first\n");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

@@ -30,12 +30,19 @@ const FILE_RECORD_IN_USE: u16 = 0x0001;
 const FILE_RECORD_DIRECTORY: u16 = 0x0002;
 const ATTRIBUTE_END: u32 = 0xFFFF_FFFF;
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
+const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_SECURITY_DESCRIPTOR: u32 = 0x50;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_REPARSE_POINT: u32 = 0xC0;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const MAX_MFT_RECORDS: u64 = 1 << 32;
+const MAX_MFT_SIZE: u64 = 1 << 48;
+const MAX_SECURITY_DESCRIPTOR_SIZE: u64 = 1 << 20;
+const MAX_ATTRIBUTE_LIST_SIZE: u64 = 1 << 20;
+const MAX_MFT_EXTENSION_RECORDS: usize = 1024;
+const MAX_MFT_ATTRIBUTE_LIST_REFS: usize = 1 << 16;
 
 /// USN reason flags.
 pub const USN_REASON_DATA_OVERWRITE: u32 = 0x0000_0001;
@@ -112,6 +119,7 @@ pub struct MftRecord {
     pub sequence: u16,
     pub in_use: bool,
     pub directory: bool,
+    pub base_reference: u64,
     pub base_record: u64,
     pub hard_links: u16,
     pub names: Vec<FileNameAttr>,
@@ -123,6 +131,11 @@ pub struct MftRecord {
     pub reparse_tag: Option<u32>,
     pub attribute_flags: u32,
     pub data_runs: Vec<DataRun>,
+    pub security_runs: Vec<DataRun>,
+    pub security_size: u64,
+    pub attribute_list_refs: Vec<u64>,
+    pub attribute_list_runs: Vec<DataRun>,
+    pub attribute_list_size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,12 +256,20 @@ pub fn parse_boot_sector(buffer: &[u8]) -> Result<BootSector> {
     if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
         return Err(format!("invalid NTFS sectors per cluster {sectors_per_cluster}").into());
     }
-    let cluster_size = bytes_per_sector as u64 * sectors_per_cluster as u64;
+    let cluster_size = (bytes_per_sector as u64)
+        .checked_mul(sectors_per_cluster as u64)
+        .ok_or("NTFS cluster size overflow")?;
     let record_byte = buffer[0x40] as i8;
     let record_size: u64 = if record_byte < 0 {
-        1u64 << (-record_byte as u32)
+        let shift = (-(record_byte as i32)) as u32;
+        if shift >= 64 {
+            return Err(format!("invalid NTFS MFT record size byte {record_byte}").into());
+        }
+        1u64.checked_shl(shift).ok_or("invalid NTFS MFT record size")?
     } else {
-        record_byte as u64 * cluster_size
+        (record_byte as u64)
+            .checked_mul(cluster_size)
+            .ok_or("NTFS MFT record size overflow")?
     };
     if record_size < 256
         || record_size > 65_536
@@ -277,7 +298,10 @@ pub fn apply_fixups(record: &mut [u8], sector_size: usize) -> Result<()> {
     let usa_offset = u16_at(record, 4).ok_or("truncated MFT header")? as usize;
     let usa_count = u16_at(record, 6).ok_or("truncated MFT header")? as usize;
     let expected = record.len() / sector_size + 1;
-    if usa_count != expected || usa_offset + usa_count * 2 > record.len() {
+    let usa_end = usa_offset
+        .checked_add(usa_count.checked_mul(2).ok_or("MFT update sequence array overflow")?)
+        .ok_or("MFT update sequence array overflow")?;
+    if usa_count != expected || usa_end > record.len() {
         return Err(format!(
             "invalid MFT update sequence array (count {usa_count}, expected {expected})"
         )
@@ -296,9 +320,13 @@ pub fn apply_fixups(record: &mut [u8], sector_size: usize) -> Result<()> {
 }
 
 pub fn decode_data_runs(data: &[u8]) -> Result<Vec<DataRun>> {
+    decode_data_runs_from(data, 0)
+}
+
+fn decode_data_runs_from(data: &[u8], start_vcn: u64) -> Result<Vec<DataRun>> {
     let mut runs = Vec::new();
     let mut offset = 0usize;
-    let mut vcn = 0u64;
+    let mut vcn = start_vcn;
     let mut current_lcn = 0i64;
     while offset < data.len() {
         let header = data[offset];
@@ -308,11 +336,11 @@ pub fn decode_data_runs(data: &[u8]) -> Result<Vec<DataRun>> {
         }
         let length_size = (header & 0x0F) as usize;
         let offset_size = (header >> 4) as usize;
-        if length_size == 0
-            || length_size > 8
-            || offset_size > 8
-            || offset + length_size + offset_size > data.len()
-        {
+        let run_end = offset
+            .checked_add(length_size)
+            .and_then(|end| end.checked_add(offset_size))
+            .ok_or("NTFS data run offset overflow")?;
+        if length_size == 0 || length_size > 8 || offset_size > 8 || run_end > data.len() {
             return Err("invalid NTFS data run".into());
         }
         let mut clusters = 0u64;
@@ -358,7 +386,8 @@ pub fn parse_sid_string(bytes: &[u8]) -> Option<String> {
     }
     let revision = bytes[0];
     let count = bytes[1] as usize;
-    if bytes.len() < 8 + count * 4 {
+    let required = 8usize.checked_add(count.checked_mul(4)?)?;
+    if bytes.len() < required {
         return None;
     }
     let mut authority = 0u64;
@@ -406,13 +435,15 @@ pub fn parse_mft_record(
     let flags = u16_at(record, 0x16).unwrap_or(0);
     let attr_offset = u16_at(record, 0x14).unwrap_or(0) as usize;
     let used_size = (u32_at(record, 0x18).unwrap_or(0) as usize).min(record.len());
-    let base_record = u64_at(record, 0x20).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
+    let base_reference = u64_at(record, 0x20).unwrap_or(0);
+    let base_record = base_reference & 0x0000_FFFF_FFFF_FFFF;
 
     let mut parsed = MftRecord {
         record_number,
         sequence,
         in_use: flags & FILE_RECORD_IN_USE != 0,
         directory: flags & FILE_RECORD_DIRECTORY != 0,
+        base_reference,
         base_record,
         hard_links,
         ..MftRecord::default()
@@ -422,14 +453,20 @@ pub fn parse_mft_record(
         return Err("invalid MFT attribute offset".into());
     }
     let mut offset = attr_offset;
-    while offset + 4 <= used_size {
+    while offset
+        .checked_add(4)
+        .map_or(false, |end| end <= used_size)
+    {
         let attr_type = u32_at(record, offset).unwrap_or(ATTRIBUTE_END);
         if attr_type == ATTRIBUTE_END {
             break;
         }
         let attr_len = u32_at(record, offset + 4)
             .ok_or("truncated MFT attribute header")? as usize;
-        if attr_len < 16 || offset + attr_len > used_size {
+        let attr_end = offset
+            .checked_add(attr_len)
+            .ok_or("MFT attribute offset overflow")?;
+        if attr_len < 16 || attr_end > used_size {
             return Err("invalid MFT attribute length".into());
         }
         let non_resident = record[offset + 8] != 0;
@@ -439,7 +476,11 @@ pub fn parse_mft_record(
         let resident_content = if !non_resident {
             let content_len = u32_at(record, offset + 16).unwrap_or(0) as usize;
             let content_offset = u16_at(record, offset + 20).unwrap_or(0) as usize;
-            if content_offset < 16 || content_offset.checked_add(content_len).map_or(true, |end| end > attr_len) {
+            if content_offset < 16
+                || content_offset
+                    .checked_add(content_len)
+                    .map_or(true, |end| end > attr_len)
+            {
                 None
             } else {
                 Some(&record[offset + content_offset..offset + content_offset + content_len])
@@ -460,6 +501,19 @@ pub fn parse_mft_record(
                     }
                 }
             }
+            ATTR_ATTRIBUTE_LIST => {
+                if let Some(content) = resident_content {
+                    parsed
+                        .attribute_list_refs
+                        .extend(parse_attribute_list(content)?);
+                } else {
+                    let (_, size, runs) = parse_nonresident_attribute(record, offset, attr_len)?;
+                    if size > 0 {
+                        parsed.attribute_list_size = parsed.attribute_list_size.max(size);
+                        parsed.attribute_list_runs.extend(runs);
+                    }
+                }
+            }
             ATTR_FILE_NAME => {
                 if let Some(content) = resident_content {
                     if let Some(name) = parse_file_name(content) {
@@ -471,27 +525,24 @@ pub fn parse_mft_record(
                 if let Some(content) = resident_content {
                     parsed.size = content.len() as u64;
                     parsed.allocated = content.len() as u64;
-                } else if attr_len >= 64 {
-                    parsed.allocated = u64_at(record, offset + 40).unwrap_or(0);
-                    parsed.size = u64_at(record, offset + 48).unwrap_or(0);
-                    let run_offset = u16_at(record, offset + 32).unwrap_or(0) as usize;
-                    if run_offset < 64 || run_offset >= attr_len {
-                        // Leave runs empty; a malformed runlist is only fatal
-                        // if this is the volume's $MFT record.
-                    } else {
-                        let run_bytes = &record[offset + run_offset..offset + attr_len];
-                        if let Ok(runs) = decode_data_runs(run_bytes) {
-                            parsed.data_runs = runs;
-                        }
-                    }
+                } else {
+                    let (allocated, size, runs) =
+                        parse_nonresident_attribute(record, offset, attr_len)?;
+                    parsed.allocated = parsed.allocated.max(allocated);
+                    parsed.size = parsed.size.max(size);
+                    parsed.data_runs.extend(runs);
                 }
             }
             ATTR_SECURITY_DESCRIPTOR => {
-                // shortcut: only resident descriptors yield an owner SID, skip
-                // non-resident ones (rare) until a live-volume workload needs them.
                 if let Some(content) = resident_content {
                     if let Some(sid) = owner_sid_from_security_descriptor(content) {
                         parsed.owner_sid = Some(sid);
+                    }
+                } else {
+                    let (_, size, runs) = parse_nonresident_attribute(record, offset, attr_len)?;
+                    if size > 0 {
+                        parsed.security_size = parsed.security_size.max(size);
+                        parsed.security_runs.extend(runs);
                     }
                 }
             }
@@ -503,15 +554,78 @@ pub fn parse_mft_record(
                 }
             }
             _ => {
-                // $ATTRIBUTE_LIST contents are not parsed; extension records
-                // are instead merged into their base record by base_record id.
                 let _ = attr_flags;
             }
         }
-        offset += attr_len;
+        offset = attr_end;
     }
 
     Ok(Some(parsed))
+}
+
+fn parse_nonresident_attribute(
+    record: &[u8],
+    offset: usize,
+    attr_len: usize,
+) -> Result<(u64, u64, Vec<DataRun>)> {
+    if attr_len < 64 {
+        return Err("truncated non-resident MFT attribute".into());
+    }
+    let allocated = u64_at(record, offset + 40).unwrap_or(0);
+    let size = u64_at(record, offset + 48).unwrap_or(0);
+    let run_offset = u16_at(record, offset + 32).unwrap_or(0) as usize;
+    let starting_vcn = u64_at(record, offset + 16).unwrap_or(0);
+    if run_offset == 0 || run_offset >= attr_len {
+        if size == 0 {
+            return Ok((allocated, size, Vec::new()));
+        }
+        return Err("invalid non-resident MFT attribute runlist offset".into());
+    }
+    let run_bytes = record
+        .get(offset + run_offset..offset + attr_len)
+        .ok_or("truncated non-resident MFT attribute")?;
+    let runs = decode_data_runs_from(run_bytes, starting_vcn)?;
+    Ok((allocated, size, runs))
+}
+
+fn parse_attribute_list(content: &[u8]) -> Result<Vec<u64>> {
+    let mut refs = Vec::new();
+    let mut offset = 0usize;
+    while offset
+        .checked_add(26)
+        .map_or(false, |end| end <= content.len())
+    {
+        let attr_type = u32_at(content, offset).unwrap_or(0);
+        if attr_type == 0 {
+            break;
+        }
+        let entry_len = u16_at(content, offset + 4).ok_or("truncated attribute list")? as usize;
+        if entry_len < 26 {
+            return Err("invalid NTFS attribute list entry length".into());
+        }
+        let entry_end = offset
+            .checked_add(entry_len)
+            .ok_or("NTFS attribute list entry overflow")?;
+        if entry_end > content.len() {
+            return Err("NTFS attribute list entry is truncated".into());
+        }
+        let name_len = content[offset + 6] as usize;
+        let name_offset = content[offset + 7] as usize;
+        if name_len > 0 {
+            let name_end = name_offset
+                .checked_add(name_len.checked_mul(2).ok_or("attribute list name overflow")?)
+                .ok_or("attribute list name overflow")?;
+            if name_offset < 26 || name_end > entry_len {
+                return Err("invalid NTFS attribute list name".into());
+            }
+        }
+        let base_ref = u64_at(content, offset + 16).ok_or("truncated attribute list")?;
+        if attr_type == ATTR_DATA || attr_type == ATTR_ATTRIBUTE_LIST {
+            refs.push(base_ref);
+        }
+        offset = entry_end;
+    }
+    Ok(refs)
 }
 
 fn parse_file_name(content: &[u8]) -> Option<FileNameAttr> {
@@ -545,6 +659,146 @@ fn parse_file_name(content: &[u8]) -> Option<FileNameAttr> {
     })
 }
 
+fn read_runs_into(
+    volume: &mut dyn NtfsVolume,
+    cluster_size: u64,
+    runs: &[DataRun],
+    mut offset: u64,
+    buffer: &mut [u8],
+) -> Result<()> {
+    if cluster_size == 0 {
+        return Err("invalid NTFS cluster size".into());
+    }
+    offset
+        .checked_add(buffer.len() as u64)
+        .ok_or("data run read overflow")?;
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        let vcn = offset / cluster_size;
+        let within = offset % cluster_size;
+        let run = runs
+            .iter()
+            .find(|run| vcn >= run.vcn && vcn - run.vcn < run.clusters)
+            .ok_or("byte offset is outside NTFS data runs")?;
+        let lcn = run.lcn.ok_or("NTFS data run is sparse")?;
+        let run_end = run
+            .vcn
+            .checked_add(run.clusters)
+            .ok_or("NTFS data run end overflow")?;
+        let bytes_in_run = run_end
+            .checked_sub(vcn)
+            .ok_or("NTFS data run VCN underflow")?
+            .checked_mul(cluster_size)
+            .and_then(|value| value.checked_sub(within))
+            .ok_or("NTFS run size overflow")?;
+        if bytes_in_run == 0 {
+            return Err("zero-length NTFS data run read".into());
+        }
+        let available = usize::try_from(bytes_in_run).unwrap_or(usize::MAX);
+        let take = (buffer.len() - filled).min(available);
+        let lcn_offset = lcn
+            .checked_add(vcn - run.vcn)
+            .ok_or("NTFS data run LCN overflow")?;
+        let disk_offset = lcn_offset
+            .checked_mul(cluster_size)
+            .and_then(|value| value.checked_add(within))
+            .ok_or("NTFS disk offset overflow")?;
+        volume.read_at(disk_offset, &mut buffer[filled..filled + take])?;
+        filled += take;
+        offset = offset
+            .checked_add(take as u64)
+            .ok_or("NTFS run read offset overflow")?;
+    }
+    Ok(())
+}
+
+fn resolve_security_descriptor(
+    record: &mut MftRecord,
+    volume: &mut dyn NtfsVolume,
+    cluster_size: u64,
+) -> Result<()> {
+    if record.owner_sid.is_some() || record.security_runs.is_empty() || record.security_size == 0 {
+        return Ok(());
+    }
+    if record.security_size > MAX_SECURITY_DESCRIPTOR_SIZE {
+        return Err("NTFS security descriptor is too large".into());
+    }
+    let size = usize::try_from(record.security_size)
+        .map_err(|_| "NTFS security descriptor size overflow")?;
+    let mut buffer = vec![0u8; size];
+    read_runs_into(volume, cluster_size, &record.security_runs, 0, &mut buffer)?;
+    if let Some(sid) = owner_sid_from_security_descriptor(&buffer) {
+        record.owner_sid = Some(sid);
+    }
+    Ok(())
+}
+
+fn validate_data_runs(runs: &[DataRun]) -> Result<()> {
+    let mut expected_vcn: Option<u64> = None;
+    for run in runs {
+        if run.clusters == 0 {
+            return Err("zero-length NTFS data run".into());
+        }
+        match expected_vcn {
+            Some(expected) if run.vcn != expected => {
+                return Err("NTFS data runs are not contiguous".into());
+            }
+            None if run.vcn != 0 => {
+                return Err("NTFS data runs do not start at VCN 0".into());
+            }
+            _ => {}
+        }
+        expected_vcn = Some(
+            run.vcn
+                .checked_add(run.clusters)
+                .ok_or("NTFS data run VCN overflow")?,
+        );
+    }
+    Ok(())
+}
+
+fn append_data_runs(base: &mut Vec<DataRun>, extra: &[DataRun]) -> Result<()> {
+    for run in extra {
+        if let Some(existing) = base.iter().find(|existing| existing.vcn == run.vcn) {
+            if existing.lcn == run.lcn && existing.clusters == run.clusters {
+                continue;
+            }
+            return Err("overlapping NTFS data runs".into());
+        }
+        base.push(run.clone());
+    }
+    base.sort_by_key(|run| run.vcn);
+    validate_data_runs(base)
+}
+
+fn div_ceil_checked(value: u64, divisor: u64, context: &str) -> Result<u64> {
+    if divisor == 0 {
+        return Err(format!("{context}: zero divisor").into());
+    }
+    value
+        .checked_add(divisor - 1)
+        .map(|rounded| rounded / divisor)
+        .ok_or_else(|| format!("{context} overflow").into())
+}
+
+fn read_attribute_list_from_runs(
+    volume: &mut dyn NtfsVolume,
+    cluster_size: u64,
+    attr_runs: &[DataRun],
+    size: u64,
+) -> Result<Vec<u64>> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    if size > MAX_ATTRIBUTE_LIST_SIZE {
+        return Err("NTFS $ATTRIBUTE_LIST is too large".into());
+    }
+    let size = usize::try_from(size).map_err(|_| "NTFS $ATTRIBUTE_LIST size overflow")?;
+    let mut buffer = vec![0u8; size];
+    read_runs_into(volume, cluster_size, attr_runs, 0, &mut buffer)?;
+    parse_attribute_list(&buffer)
+}
+
 /// Reader over the `$MFT` data runs discovered from record 0.
 pub struct MftReader {
     pub boot: BootSector,
@@ -565,29 +819,120 @@ impl MftReader {
             .ok_or("MFT offset overflow")?;
         let mut buffer = vec![0u8; record_size];
         volume.read_at(mft_offset, &mut buffer)?;
-        // shortcut: only record 0's unnamed $DATA run list is used; an $MFT
-        // split across an $ATTRIBUTE_LIST extension record is not merged here.
-        let record0 = parse_mft_record(&mut buffer, boot.bytes_per_sector as usize, 0)?
+        let mut record0 = parse_mft_record(&mut buffer, boot.bytes_per_sector as usize, 0)?
             .ok_or("could not read the $MFT record")?;
         let mut runs = record0.data_runs.clone();
         if runs.is_empty() && record0.size > 0 {
-            let clusters = (record0.size + boot.cluster_size - 1) / boot.cluster_size;
+            let clusters =
+                div_ceil_checked(record0.size, boot.cluster_size, "MFT cluster count")?;
+            if clusters == 0 {
+                return Err("could not locate the $MFT data runs".into());
+            }
             runs.push(DataRun {
                 vcn: 0,
                 lcn: Some(boot.mft_lcn),
                 clusters,
             });
         }
-        if runs.is_empty() || record0.size == 0 {
+        if runs.is_empty() {
             return Err("could not locate the $MFT data runs".into());
         }
-        let record_count =
-            (record0.size + record_size as u64 - 1) / record_size as u64;
+        runs.sort_by_key(|run| run.vcn);
+        validate_data_runs(&runs)?;
+
+        let mut pending_refs = record0.attribute_list_refs.clone();
+        if !record0.attribute_list_runs.is_empty() && record0.attribute_list_size > 0 {
+            pending_refs.extend(read_attribute_list_from_runs(
+                volume,
+                boot.cluster_size,
+                &record0.attribute_list_runs,
+                record0.attribute_list_size,
+            )?);
+        }
+        if pending_refs.len() > MAX_MFT_ATTRIBUTE_LIST_REFS {
+            return Err("too many $MFT attribute list references".into());
+        }
+
+        let mut visited: HashSet<u64> = HashSet::new();
+        visited.insert(0);
+        let mut extension_count = 0usize;
+        let mut index = 0usize;
+        while index < pending_refs.len() {
+            let raw_ref = pending_refs[index];
+            index += 1;
+            let record_number = raw_ref & 0x0000_FFFF_FFFF_FFFF;
+            let expected_sequence = (raw_ref >> 48) as u16;
+            if record_number == 0 || !visited.insert(record_number) {
+                continue;
+            }
+            if visited.len() > MAX_MFT_EXTENSION_RECORDS + 1 {
+                return Err("too many $MFT extension records".into());
+            }
+            let byte_offset = record_number
+                .checked_mul(record_size as u64)
+                .ok_or("MFT extension record offset overflow")?;
+            let mut ext_buffer = vec![0u8; record_size];
+            read_runs_into(
+                volume,
+                boot.cluster_size,
+                &runs,
+                byte_offset,
+                &mut ext_buffer,
+            )?;
+            let Some(extension) =
+                parse_mft_record(&mut ext_buffer, boot.bytes_per_sector as usize, record_number)?
+            else {
+                continue;
+            };
+            if !extension.in_use || extension.base_record != 0 {
+                continue;
+            }
+            if expected_sequence != 0 && extension.sequence != expected_sequence {
+                return Err("$MFT extension record sequence mismatch".into());
+            }
+            extension_count += 1;
+            if extension_count > MAX_MFT_EXTENSION_RECORDS {
+                return Err("too many $MFT extension records".into());
+            }
+            merge_extension(&mut record0, &extension);
+            append_data_runs(&mut runs, &extension.data_runs)?;
+            pending_refs.extend(extension.attribute_list_refs.iter().copied());
+            if !extension.attribute_list_runs.is_empty() && extension.attribute_list_size > 0 {
+                pending_refs.extend(read_attribute_list_from_runs(
+                    volume,
+                    boot.cluster_size,
+                    &extension.attribute_list_runs,
+                    extension.attribute_list_size,
+                )?);
+            }
+            if pending_refs.len() > MAX_MFT_ATTRIBUTE_LIST_REFS {
+                return Err("too many $MFT attribute list references".into());
+            }
+        }
+
+        let mft_size = record0.size;
+        if mft_size == 0 || mft_size > MAX_MFT_SIZE {
+            return Err(format!("invalid $MFT size {mft_size}").into());
+        }
+        let record_count = div_ceil_checked(mft_size, record_size as u64, "MFT record count")?;
+        if record_count == 0 || record_count > MAX_MFT_RECORDS {
+            return Err(format!("invalid $MFT record count {record_count}").into());
+        }
+        let total_clusters = runs
+            .iter()
+            .try_fold(0u64, |total, run| total.checked_add(run.clusters))
+            .ok_or("$MFT cluster count overflow")?;
+        let total_bytes = total_clusters
+            .checked_mul(boot.cluster_size)
+            .ok_or("$MFT byte size overflow")?;
+        if mft_size > total_bytes {
+            return Err("$MFT data runs are shorter than its recorded size".into());
+        }
         Ok(MftReader {
             boot,
             runs,
-            mft_size: record0.size,
-            record_count: record_count.max(1),
+            mft_size,
+            record_count,
         })
     }
 
@@ -604,49 +949,31 @@ impl MftReader {
             .checked_mul(self.boot.record_size as u64)
             .ok_or("MFT record offset overflow")?;
         self.read_mft_bytes(volume, byte_offset, &mut buffer)?;
-        parse_mft_record(&mut buffer, self.boot.bytes_per_sector as usize, record_number)
+        let mut record =
+            parse_mft_record(&mut buffer, self.boot.bytes_per_sector as usize, record_number)?;
+        if let Some(record) = &mut record {
+            resolve_security_descriptor(record, volume, self.boot.cluster_size)?;
+        }
+        Ok(record)
     }
 
     fn read_mft_bytes(
         &self,
         volume: &mut dyn NtfsVolume,
-        mut offset: u64,
+        offset: u64,
         buffer: &mut [u8],
     ) -> Result<()> {
-        let cluster = self.boot.cluster_size;
         let end = offset
             .checked_add(buffer.len() as u64)
             .ok_or("MFT read overflow")?;
-        if end > self.mft_size.saturating_add(self.boot.record_size as u64) {
+        let limit = self
+            .mft_size
+            .checked_add(self.boot.record_size as u64)
+            .unwrap_or(u64::MAX);
+        if end > limit {
             return Err("MFT read past end of $MFT data".into());
         }
-        let mut filled = 0usize;
-        while filled < buffer.len() {
-            let vcn = offset / cluster;
-            let within = offset % cluster;
-            let run = self
-                .runs
-                .iter()
-                .find(|run| vcn >= run.vcn && vcn < run.vcn + run.clusters)
-                .ok_or("MFT byte offset is outside $MFT data runs")?;
-            let lcn = run.lcn.ok_or("MFT data run is sparse")?;
-            let run_end = run.vcn + run.clusters;
-            let bytes_in_run = (run_end - vcn)
-                .checked_mul(cluster)
-                .and_then(|value| value.checked_sub(within))
-                .ok_or("MFT run size overflow")?;
-            let take = (buffer.len() - filled)
-                .min(bytes_in_run as usize)
-                .min(usize::MAX);
-            let disk_offset = (lcn + (vcn - run.vcn))
-                .checked_mul(cluster)
-                .and_then(|value| value.checked_add(within))
-                .ok_or("MFT disk offset overflow")?;
-            volume.read_at(disk_offset, &mut buffer[filled..filled + take])?;
-            filled += take;
-            offset += take as u64;
-        }
-        Ok(())
+        read_runs_into(volume, self.boot.cluster_size, &self.runs, offset, buffer)
     }
 }
 
@@ -686,9 +1013,12 @@ fn merge_extension(base: &mut MftRecord, extension: &MftRecord) {
     if base.attribute_flags == 0 {
         base.attribute_flags = extension.attribute_flags;
     }
-    if base.data_runs.is_empty() {
-        base.data_runs = extension.data_runs.clone();
+    for run in &extension.data_runs {
+        if !base.data_runs.iter().any(|existing| existing.vcn == run.vcn) {
+            base.data_runs.push(run.clone());
+        }
     }
+    base.data_runs.sort_by_key(|run| run.vcn);
 }
 
 fn directory_name_rank(namespace: u8) -> u8 {
@@ -831,7 +1161,7 @@ fn read_mft_entries(
                 if !record.in_use {
                     continue;
                 }
-                if record.base_record == 0 {
+                if record.base_reference == 0 {
                     records.insert(record.record_number, record);
                 } else if let Some(base) = records.get_mut(&record.base_record) {
                     merge_extension(base, &record);
@@ -863,7 +1193,7 @@ fn read_mft_entries(
             mtime: root.mtime,
             atime: root.atime,
             sid: root.owner_sid.clone(),
-            file_id: file_id_for_record(root.record_number),
+            file_id: file_id_for_record(root.record_number, root.sequence),
             hard_links: root.hard_links,
         });
     } else {
@@ -875,7 +1205,7 @@ fn read_mft_entries(
             mtime: None,
             atime: None,
             sid: None,
-            file_id: file_id_for_record(MFT_ROOT_RECORD),
+            file_id: file_id_for_record(MFT_ROOT_RECORD, 0),
             hard_links: 1,
         });
     }
@@ -904,7 +1234,7 @@ fn read_mft_entries(
                 mtime: record.mtime,
                 atime: record.atime,
                 sid: record.owner_sid.clone(),
-                file_id: file_id_for_record(id),
+                file_id: file_id_for_record(id, record.sequence),
                 hard_links: record.hard_links,
             });
             continue;
@@ -933,7 +1263,7 @@ fn read_mft_entries(
                 mtime: record.mtime.or(name.mtime),
                 atime: record.atime.or(name.atime),
                 sid: record.owner_sid.clone(),
-                file_id: file_id_for_record(id),
+                file_id: file_id_for_record(id, record.sequence),
                 hard_links: record.hard_links,
             });
         }
@@ -1039,16 +1369,29 @@ fn rebase_and_filter(
     Ok((out, 0, hardlinks))
 }
 
-fn file_id_for_record(record_number: u64) -> String {
+fn file_id_for_record(record_number: u64, sequence: u16) -> String {
+    format!("{record_number:x}:{sequence:x}")
+}
+
+fn legacy_file_id_for_record(record_number: u64) -> String {
     format!("{record_number:x}")
 }
 
-fn parse_file_id(file_id: &str) -> Option<u64> {
-    u64::from_str_radix(file_id, 16).ok()
+fn parse_file_id(file_id: &str) -> Option<(u64, Option<u16>)> {
+    if let Some((record, sequence)) = file_id.split_once(':') {
+        Some((
+            u64::from_str_radix(record, 16).ok()?,
+            Some(u16::from_str_radix(sequence, 16).ok()?),
+        ))
+    } else {
+        Some((u64::from_str_radix(file_id, 16).ok()?, None))
+    }
 }
 
 fn usn_file_id(raw: u64) -> String {
-    file_id_for_record(raw & 0x0000_FFFF_FFFF_FFFF)
+    let record_number = raw & 0x0000_FFFF_FFFF_FFFF;
+    let sequence = (raw >> 48) as u16;
+    file_id_for_record(record_number, sequence)
 }
 
 fn uuid_file_id(bytes: &[u8]) -> String {
@@ -1059,12 +1402,18 @@ fn uuid_file_id(bytes: &[u8]) -> String {
 pub fn parse_usn_records(buffer: &[u8]) -> Result<Vec<UsnRecord>> {
     let mut records = Vec::new();
     let mut offset = 0usize;
-    while offset + 4 <= buffer.len() {
+    while offset
+        .checked_add(4)
+        .map_or(false, |end| end <= buffer.len())
+    {
         let record_len = u32_at(buffer, offset).unwrap_or(0) as usize;
         if record_len == 0 {
             break;
         }
-        if record_len < 8 || offset + record_len > buffer.len() {
+        let record_end = offset
+            .checked_add(record_len)
+            .ok_or("USN record offset overflow")?;
+        if record_len < 8 || record_end > buffer.len() {
             return Err("invalid USN record length".into());
         }
         let record = &buffer[offset..offset + record_len];
@@ -1119,7 +1468,7 @@ pub fn parse_usn_records(buffer: &[u8]) -> Result<Vec<UsnRecord>> {
             other => return Err(format!("unsupported USN record version {other}").into()),
         };
         records.push(parsed);
-        offset += record_len;
+        offset = record_end;
     }
     Ok(records)
 }
@@ -1413,7 +1762,7 @@ fn try_incremental(
     let new_state_text = new_state.encode();
     let host = crate::hostname();
     let glob = GlobSet::new(&options.excludes);
-    let mut errors = 0u64;
+    let errors = 0u64;
 
     let transaction = connection.unchecked_transaction()?;
     let snapshot_id = store::insert_snapshot(
@@ -1443,7 +1792,7 @@ fn try_incremental(
         if record.reason & USN_RELEVANT_CHANGES == 0 {
             continue;
         }
-        match refresh_file(
+        if let Err(err) = refresh_file(
             &transaction,
             snapshot_id,
             &record.file_id,
@@ -1451,8 +1800,11 @@ fn try_incremental(
             volume,
             &glob,
         ) {
-            Ok(()) => {}
-            Err(_) => errors += 1,
+            eprintln!(
+                "warning: NTFS incremental scan unavailable ({err}); running a full MFT scan"
+            );
+            drop(transaction);
+            return Ok(None);
         }
     }
 
@@ -1463,10 +1815,11 @@ fn try_incremental(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     store::write_directory_rollups(&transaction, snapshot_id)?;
+    let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     store::finish_snapshot(
         &transaction,
         snapshot_id,
-        started.elapsed().as_millis() as i64,
+        elapsed_ms,
         entry_count.max(0) as u64,
         total_bytes.max(0) as u64,
         total_allocated.max(0) as u64,
@@ -1492,14 +1845,21 @@ fn try_incremental(
     }))
 }
 
-fn parent_path(tx: &Transaction<'_>, snapshot_id: i64, parent_id: &str) -> Result<Option<String>> {
+fn parent_path(
+    tx: &Transaction<'_>,
+    snapshot_id: i64,
+    parent_record: u64,
+) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
+    let legacy_id = legacy_file_id_for_record(parent_record);
+    let prefix = format!("{parent_record:x}:");
     let path = tx
         .query_row(
             "SELECT path FROM entry
-              WHERE snapshot_id = ?1 AND file_id = ?2 AND kind = ?3
+              WHERE snapshot_id = ?1 AND kind = ?2
+                AND (file_id = ?3 OR substr(file_id, 1, length(?4)) = ?4)
               LIMIT 1",
-            params![snapshot_id, parent_id, KIND_DIR],
+            params![snapshot_id, KIND_DIR, legacy_id, prefix],
             |row| row.get(0),
         )
         .optional()?;
@@ -1520,11 +1880,15 @@ fn delete_subtree(tx: &Transaction<'_>, snapshot_id: i64, path: &str) -> Result<
 }
 
 fn delete_file(tx: &Transaction<'_>, snapshot_id: i64, file_id: &str) -> Result<()> {
+    let legacy_id = parse_file_id(file_id)
+        .map(|(record_number, _)| legacy_file_id_for_record(record_number))
+        .unwrap_or_else(|| file_id.to_string());
     let mut statement = tx.prepare(
-        "SELECT path, kind FROM entry WHERE snapshot_id = ?1 AND file_id = ?2",
+        "SELECT path, kind FROM entry
+          WHERE snapshot_id = ?1 AND (file_id = ?2 OR file_id = ?3)",
     )?;
     let rows: Vec<(String, i64)> = statement
-        .query_map(params![snapshot_id, file_id], |row| {
+        .query_map(params![snapshot_id, file_id, legacy_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1539,8 +1903,8 @@ fn delete_file(tx: &Transaction<'_>, snapshot_id: i64, file_id: &str) -> Result<
         )?;
     }
     tx.execute(
-        "DELETE FROM entry WHERE snapshot_id = ?1 AND file_id = ?2",
-        params![snapshot_id, file_id],
+        "DELETE FROM entry WHERE snapshot_id = ?1 AND (file_id = ?2 OR file_id = ?3)",
+        params![snapshot_id, file_id, legacy_id],
     )?;
     Ok(())
 }
@@ -1550,6 +1914,9 @@ fn insert_entry(
     snapshot_id: i64,
     entry: &EntryWithId,
 ) -> Result<()> {
+    let size = i64::try_from(entry.size).map_err(|_| "NTFS entry size exceeds i64::MAX")?;
+    let allocated =
+        i64::try_from(entry.allocated).map_err(|_| "NTFS allocated size exceeds i64::MAX")?;
     tx.execute(
         "DELETE FROM entry WHERE snapshot_id = ?1 AND path = ?2",
         params![snapshot_id, entry.path],
@@ -1562,8 +1929,8 @@ fn insert_entry(
             snapshot_id,
             entry.path,
             entry.kind,
-            entry.size as i64,
-            entry.allocated as i64,
+            size,
+            allocated,
             entry.mtime,
             entry.atime,
             entry.sid,
@@ -1584,6 +1951,12 @@ struct EntryWithId {
     file_id: String,
 }
 
+struct ResolvedPath {
+    path: String,
+    mtime: Option<i64>,
+    atime: Option<i64>,
+}
+
 fn refresh_file(
     tx: &Transaction<'_>,
     snapshot_id: i64,
@@ -1592,23 +1965,32 @@ fn refresh_file(
     volume: &mut dyn NtfsVolume,
     excludes: &GlobSet,
 ) -> Result<()> {
-    let Some(record_number) = parse_file_id(file_id) else {
+    let Some((record_number, expected_sequence)) = parse_file_id(file_id) else {
         return Ok(());
     };
     let record = match reader.read_record(volume, record_number)? {
-        Some(record) if record.in_use && record.base_record == 0 => record,
+        Some(record)
+            if record.in_use
+                && record.base_reference == 0
+                && expected_sequence.map_or(true, |sequence| sequence == record.sequence) =>
+        {
+            record
+        }
         _ => {
             delete_file(tx, snapshot_id, file_id)?;
             return Ok(());
         }
     };
+    let canonical_id = file_id_for_record(record.record_number, record.sequence);
+    let legacy_id = legacy_file_id_for_record(record_number);
 
     let old_rows: Vec<(String, i64)> = {
         let mut statement = tx.prepare(
-            "SELECT path, kind FROM entry WHERE snapshot_id = ?1 AND file_id = ?2",
+            "SELECT path, kind FROM entry
+              WHERE snapshot_id = ?1 AND (file_id = ?2 OR file_id = ?3)",
         )?;
         let rows = statement
-            .query_map(params![snapshot_id, file_id], |row| {
+            .query_map(params![snapshot_id, file_id, legacy_id], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1616,29 +1998,30 @@ fn refresh_file(
     };
 
     let names = preferred_names(&record);
-    let parent_paths: Vec<(String, String)> = names
-        .iter()
-        .filter_map(|name| {
-            let parent_id = file_id_for_record(name.parent_record);
-            let parent = parent_path(tx, snapshot_id, &parent_id).ok().flatten()?;
-            let path = join_path(&parent, &name.name);
-            if is_reserved_metadata_path(&path) || path_is_excluded(excludes, &path) {
-                None
-            } else {
-                Some((path, parent))
-            }
-        })
-        .collect();
+    let mut resolved: Vec<ResolvedPath> = Vec::new();
+    for name in &names {
+        let Some(parent) = parent_path(tx, snapshot_id, name.parent_record)? else {
+            continue;
+        };
+        let path = join_path(&parent, &name.name);
+        if is_reserved_metadata_path(&path) || path_is_excluded(excludes, &path) {
+            continue;
+        }
+        resolved.push(ResolvedPath {
+            path,
+            mtime: record.mtime.or(name.mtime),
+            atime: record.atime.or(name.atime),
+        });
+    }
+    resolved.sort_by(|left, right| left.path.cmp(&right.path));
+    resolved.dedup_by(|left, right| left.path == right.path);
 
     let kind = entry_kind(&record);
 
     if record.directory || kind == KIND_DIR {
-        let new_path = parent_paths.into_iter().next().map(|(path, _)| path);
-        let Some(new_path) = new_path else {
-            for (old_path, _) in old_rows {
-                delete_subtree(tx, snapshot_id, &old_path)?;
-            }
-            delete_file(tx, snapshot_id, file_id)?;
+        let Some(new_path) = resolved.into_iter().next().map(|resolved| resolved.path) else {
+            // Do not wipe descendants when the parent cannot be resolved from the
+            // snapshot; explicit USN deletes still remove subtrees via delete_file.
             return Ok(());
         };
 
@@ -1665,31 +2048,29 @@ fn refresh_file(
                 mtime: record.mtime,
                 atime: record.atime,
                 sid: record.owner_sid.clone(),
-                file_id: file_id.to_string(),
+                file_id: canonical_id,
             },
         )?;
         return Ok(());
     }
 
-    let mut paths: Vec<String> = parent_paths.into_iter().map(|(path, _)| path).collect();
-    paths.sort();
-    paths.dedup();
-    if paths.is_empty() {
+    if resolved.is_empty() {
         delete_file(tx, snapshot_id, file_id)?;
         return Ok(());
     }
+    let paths: Vec<&str> = resolved.iter().map(|entry| entry.path.as_str()).collect();
 
     let mut old_paths: Vec<String> = old_rows.into_iter().map(|(path, _)| path).collect();
     old_paths.sort();
     for old_path in old_paths {
-        if !paths.contains(&old_path) {
+        if !paths.contains(&old_path.as_str()) {
             tx.execute(
                 "DELETE FROM entry WHERE snapshot_id = ?1 AND path = ?2",
                 params![snapshot_id, old_path],
             )?;
         }
     }
-    for (index, path) in paths.into_iter().enumerate() {
+    for (index, resolved) in resolved.into_iter().enumerate() {
         let (size, allocated) = if index == 0 {
             (record.size, record.allocated)
         } else {
@@ -1699,14 +2080,14 @@ fn refresh_file(
             tx,
             snapshot_id,
             &EntryWithId {
-                path,
+                path: resolved.path,
                 kind,
                 size,
                 allocated,
-                mtime: record.mtime,
-                atime: record.atime,
+                mtime: resolved.mtime,
+                atime: resolved.atime,
                 sid: record.owner_sid.clone(),
-                file_id: file_id.to_string(),
+                file_id: canonical_id.clone(),
             },
         )?;
     }
@@ -1749,19 +2130,34 @@ mod tests {
         attr
     }
 
-    fn nonresident_attr(attr_type: u32, allocated: u64, size: u64, runs: &[u8]) -> Vec<u8> {
+    fn nonresident_attr_with_vcn(
+        attr_type: u32,
+        starting_vcn: u64,
+        allocated: u64,
+        size: u64,
+        runs: &[u8],
+    ) -> Vec<u8> {
         let run_offset = 64u16;
         let len = 64 + runs.len();
         let mut attr = vec![0u8; len];
         attr[0..4].copy_from_slice(&attr_type.to_le_bytes());
         attr[4..8].copy_from_slice(&(len as u32).to_le_bytes());
         attr[8] = 1;
+        attr[16..24].copy_from_slice(&starting_vcn.to_le_bytes());
         attr[32..34].copy_from_slice(&run_offset.to_le_bytes());
         attr[40..48].copy_from_slice(&allocated.to_le_bytes());
         attr[48..56].copy_from_slice(&size.to_le_bytes());
         attr[56..64].copy_from_slice(&size.to_le_bytes());
         attr[64..].copy_from_slice(runs);
         attr
+    }
+
+    fn nonresident_attr(attr_type: u32, allocated: u64, size: u64, runs: &[u8]) -> Vec<u8> {
+        nonresident_attr_with_vcn(attr_type, 0, allocated, size, runs)
+    }
+
+    fn file_ref(record_number: u64, sequence: u16) -> u64 {
+        record_number | ((sequence as u64) << 48)
     }
 
     fn encode_run(lcn: u64, clusters: u64) -> Vec<u8> {
@@ -1799,7 +2195,7 @@ mod tests {
         resident_attr(ATTR_FILE_NAME, &content)
     }
 
-    fn security_attr(sid: &str) -> Vec<u8> {
+    fn security_content(sid: &str) -> Vec<u8> {
         // parse "S-1-5-21-1" into a binary SID
         let parts: Vec<&str> = sid.split('-').collect();
         let revision: u8 = parts[1].parse().unwrap();
@@ -1817,7 +2213,11 @@ mod tests {
         content[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
         content[4..8].copy_from_slice(&owner_offset.to_le_bytes());
         content.extend_from_slice(&sid_bytes);
-        resident_attr(ATTR_SECURITY_DESCRIPTOR, &content)
+        content
+    }
+
+    fn security_attr(sid: &str) -> Vec<u8> {
+        resident_attr(ATTR_SECURITY_DESCRIPTOR, &security_content(sid))
     }
 
     fn data_attr(size: u64, allocated: u64) -> Vec<u8> {
@@ -2067,7 +2467,7 @@ mod tests {
         assert_eq!(report.mtime, Some(200));
         assert_eq!(report.atime, Some(150));
         assert_eq!(report.sid.as_deref(), Some("S-1-5-21-1-2"));
-        assert_eq!(report.file_id, "7");
+        assert_eq!(report.file_id, "7:1");
     }
 
     #[test]
@@ -2142,8 +2542,8 @@ mod tests {
         buffer.extend_from_slice(&second);
         let records = parse_usn_records(&buffer).unwrap();
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].file_id, "7");
-        assert_eq!(records[0].parent_file_id, "5");
+        assert_eq!(records[0].file_id, "7:0");
+        assert_eq!(records[0].parent_file_id, "5:0");
         assert_eq!(records[0].usn, 100);
         assert_eq!(records[0].name, "a.txt");
         assert_eq!(records[1].reason, USN_REASON_FILE_DELETE);
@@ -2169,8 +2569,8 @@ mod tests {
         }
         let parsed = parse_usn_records(&record).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].file_id, "7");
-        assert_eq!(parsed[0].parent_file_id, "5");
+        assert_eq!(parsed[0].file_id, "7:0");
+        assert_eq!(parsed[0].parent_file_id, "5:0");
         assert_eq!(parsed[0].usn, 123);
         assert_eq!(parsed[0].name, "v3.txt");
     }
@@ -2203,13 +2603,13 @@ mod tests {
             0,
             &[file_name_attr(5, "gone.txt", 1, 100, 100)],
         );
-        // Record 9 is a new file in the root directory.
+        // Record 9 is a new file in the root directory. It intentionally has no
+        // $STANDARD_INFORMATION attribute so the FILE_NAME timestamp fallback is used.
         records[9] = raw_record(
             9,
             FILE_RECORD_IN_USE,
             0,
             &[
-                standard_info(500, 450, 0),
                 file_name_attr(5, "fresh.bin", 1, 1234, 1536),
                 security_attr("S-1-5-21-9"),
                 data_attr(1234, 1536),
@@ -2239,10 +2639,10 @@ mod tests {
             "INSERT INTO entry
                  (snapshot_id, path, kind, size, allocated, mtime, atime, uid, gid, sid, file_id)
              VALUES
-                 (1, '.', 1, 0, 0, 1, 1, NULL, NULL, NULL, '5'),
-                 (1, 'docs', 1, 0, 0, 1, 1, NULL, NULL, NULL, '6'),
-                 (1, 'docs/old.txt', 0, 1000, 1024, 1, 1, NULL, NULL, 'S-1-5-21-7', '7'),
-                 (1, 'gone.txt', 0, 100, 100, 1, 1, NULL, NULL, NULL, '8')",
+                 (1, '.', 1, 0, 0, 1, 1, NULL, NULL, NULL, '5:1'),
+                 (1, 'docs', 1, 0, 0, 1, 1, NULL, NULL, NULL, '6:1'),
+                 (1, 'docs/old.txt', 0, 1000, 1024, 1, 1, NULL, NULL, 'S-1-5-21-7', '7:1'),
+                 (1, 'gone.txt', 0, 100, 100, 1, 1, NULL, NULL, NULL, '8:1')",
         )
         .unwrap();
         tx.execute("UPDATE entry SET snapshot_id = ?1", [id]).unwrap();
@@ -2278,10 +2678,10 @@ mod tests {
 
         let mut volume = fixture_volume(&sample_incremental_records());
         volume.journal = Some(UsnJournal { id: 7, first_usn: 50, next_usn: 200 });
-        let mut usn = usn_v2(0, 7, 6, 110, USN_REASON_RENAME_OLD_NAME, "old.txt");
-        usn.extend_from_slice(&usn_v2(0, 7, 6, 111, USN_REASON_RENAME_NEW_NAME, "new.txt"));
-        usn.extend_from_slice(&usn_v2(0, 8, 5, 120, USN_REASON_FILE_DELETE, "gone.txt"));
-        usn.extend_from_slice(&usn_v2(0, 9, 5, 130, USN_REASON_FILE_CREATE, "fresh.bin"));
+        let mut usn = usn_v2(0, file_ref(7, 1), file_ref(6, 1), 110, USN_REASON_RENAME_OLD_NAME, "old.txt");
+        usn.extend_from_slice(&usn_v2(0, file_ref(7, 1), file_ref(6, 1), 111, USN_REASON_RENAME_NEW_NAME, "new.txt"));
+        usn.extend_from_slice(&usn_v2(0, file_ref(8, 1), file_ref(5, 1), 120, USN_REASON_FILE_DELETE, "gone.txt"));
+        usn.extend_from_slice(&usn_v2(0, file_ref(9, 1), file_ref(5, 1), 130, USN_REASON_FILE_CREATE, "fresh.bin"));
         volume.usn = usn;
 
         let stats = try_incremental(&options, &mut volume, "/data", Instant::now())
@@ -2306,6 +2706,14 @@ mod tests {
         assert!(!paths.contains(&"gone.txt"), "{paths:?}");
         let new_file = rows.iter().find(|(path, _, _)| path == "docs/new.txt").unwrap();
         assert_eq!(new_file.1, 5000);
+        let fresh_mtime: Option<i64> = conn
+            .query_row(
+                "SELECT mtime FROM entry WHERE snapshot_id = ?1 AND path = 'fresh.bin'",
+                [stats.snapshot_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh_mtime, Some(-11_644_473_600));
         let meta = store::read_snapshot(&conn, Some(stats.snapshot_id)).unwrap();
         assert_eq!(meta.total_bytes, 5000 + 1234);
         let new_state = NtfsState::decode(meta.ntfs_state.as_deref().unwrap()).unwrap();
@@ -2339,5 +2747,332 @@ mod tests {
     fn parse_sid_formats_standard_sid() {
         let bytes = [1u8, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0];
         assert_eq!(parse_sid_string(&bytes).as_deref(), Some("S-1-5-21-1"));
+    }
+
+    #[test]
+    fn boot_sector_rejects_out_of_range_record_size_bytes() {
+        for byte in [-128i8, -127, -64, -63, -1] {
+            let boot = boot_sector(4, 77, byte);
+            assert!(parse_boot_sector(&boot).is_err(), "byte {byte}");
+        }
+        assert_eq!(parse_boot_sector(&boot_sector(4, 77, -9)).unwrap().record_size, 512);
+        assert_eq!(parse_boot_sector(&boot_sector(4, 77, -10)).unwrap().record_size, 1024);
+        assert_eq!(parse_boot_sector(&boot_sector(4, 77, -12)).unwrap().record_size, 4096);
+        assert_eq!(parse_boot_sector(&boot_sector(4, 77, 1)).unwrap().record_size, 512);
+    }
+
+    #[test]
+    fn mft_open_rejects_overflowing_and_absurd_sizes() {
+        for size in [u64::MAX, 1u64 << 63, (1u64 << 48) + 1] {
+            let record0 = raw_record(
+                0,
+                FILE_RECORD_IN_USE,
+                0,
+                &[nonresident_attr(ATTR_DATA, 16384, size, &encode_run(2, 32))],
+            );
+            let mut records = vec![vec![0u8; RECORD]; 16];
+            records[0] = record0;
+            let mut volume = fixture_volume(&records);
+            assert!(MftReader::open(&mut volume).is_err(), "size {size}");
+        }
+        let record0 = raw_record(
+            0,
+            FILE_RECORD_IN_USE,
+            0,
+            &[nonresident_attr(ATTR_DATA, 16384, 1 << 20, &encode_run(2, 32))],
+        );
+        let mut records = vec![vec![0u8; RECORD]; 16];
+        records[0] = record0;
+        let mut volume = fixture_volume(&records);
+        assert!(MftReader::open(&mut volume).is_err());
+    }
+
+    #[test]
+    fn malformed_runlists_error_without_overflow() {
+        let mut runs = vec![0x08];
+        runs.extend_from_slice(&u64::MAX.to_le_bytes());
+        runs.extend_from_slice(&[0x01, 1]);
+        assert!(decode_data_runs(&runs).is_err());
+
+        let mut lcn_overflow = vec![0x81, 1];
+        lcn_overflow.extend_from_slice(&i64::MAX.to_le_bytes());
+        lcn_overflow.extend_from_slice(&[0x81, 1]);
+        lcn_overflow.extend_from_slice(&1i64.to_le_bytes());
+        assert!(decode_data_runs(&lcn_overflow).is_err());
+
+        assert!(decode_data_runs(&[0x21, 1, 2]).is_err());
+
+        let mut volume = MemoryVolume {
+            data: vec![0u8; 1024],
+            journal: None,
+            usn: Vec::new(),
+        };
+        let mut buffer = [0u8; 4];
+        let overflow_lcn = [DataRun { vcn: 0, lcn: Some(u64::MAX), clusters: 1 }];
+        assert!(read_runs_into(&mut volume, 512, &overflow_lcn, 0, &mut buffer).is_err());
+        let sparse = [DataRun { vcn: 0, lcn: None, clusters: 1 }];
+        assert!(read_runs_into(&mut volume, 512, &sparse, 0, &mut buffer).is_err());
+        let short = [DataRun { vcn: 0, lcn: Some(1), clusters: 1 }];
+        assert!(read_runs_into(&mut volume, 512, &short, 1024, &mut buffer).is_err());
+    }
+
+    #[test]
+    fn nonresident_security_descriptor_resolves_owner_sid() {
+        let mut records = sample_records();
+        let content = security_content("S-1-5-21-44");
+        records[7] = raw_record(
+            7,
+            FILE_RECORD_IN_USE,
+            0,
+            &[
+                standard_info(200, 150, 0),
+                file_name_attr(6, "report.txt", 1, 1000, 1024),
+                nonresident_attr(
+                    ATTR_SECURITY_DESCRIPTOR,
+                    512,
+                    content.len() as u64,
+                    &encode_run(40, 1),
+                ),
+                data_attr(1000, 1024),
+            ],
+        );
+        let mut volume = fixture_volume(&records);
+        volume.data.resize(41 * 512, 0);
+        volume.data[40 * 512..40 * 512 + content.len()].copy_from_slice(&content);
+        let reader = MftReader::open(&mut volume).unwrap();
+        let record = reader.read_record(&mut volume, 7).unwrap().unwrap();
+        assert_eq!(record.owner_sid.as_deref(), Some("S-1-5-21-44"));
+    }
+
+    #[test]
+    fn mft_attribute_list_merges_split_mft_data_runs() {
+        let mut records = vec![vec![0u8; RECORD]; 32];
+        let mut list_entry = vec![0u8; 26];
+        list_entry[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        list_entry[4..6].copy_from_slice(&26u16.to_le_bytes());
+        list_entry[8..16].copy_from_slice(&32u64.to_le_bytes());
+        list_entry[16..24].copy_from_slice(&file_ref(10, 1).to_le_bytes());
+        records[0] = raw_record(
+            0,
+            FILE_RECORD_IN_USE,
+            0,
+            &[
+                standard_info(100, 90, 0),
+                file_name_attr(5, "$MFT", 1, 32768, 32768),
+                resident_attr(ATTR_ATTRIBUTE_LIST, &list_entry),
+                nonresident_attr(ATTR_DATA, 16384, 32768, &encode_run(2, 32)),
+            ],
+        );
+        records[5] = raw_record(
+            5,
+            FILE_RECORD_IN_USE | FILE_RECORD_DIRECTORY,
+            0,
+            &[
+                standard_info(100, 90, FILE_ATTRIBUTE_DIRECTORY),
+                file_name_attr(5, ".", 1, 0, 0),
+            ],
+        );
+        records[10] = raw_record(
+            10,
+            FILE_RECORD_IN_USE,
+            file_ref(0, 1),
+            &[nonresident_attr_with_vcn(
+                ATTR_DATA,
+                32,
+                16384,
+                32768,
+                &encode_run(100, 32),
+            )],
+        );
+        records[20] = raw_record(
+            20,
+            FILE_RECORD_IN_USE,
+            0,
+            &[
+                standard_info(200, 150, 0),
+                file_name_attr(5, "deep.txt", 1, 77, 512),
+                data_attr(77, 512),
+            ],
+        );
+
+        let cluster = 512usize;
+        let mft_lcn = 2usize;
+        let mut data = vec![0u8; 140 * cluster];
+        data[..512].copy_from_slice(&boot_sector(mft_lcn as u64, 42, -10));
+        for index in 0..16 {
+            let offset = mft_lcn * cluster + index * RECORD;
+            data[offset..offset + RECORD].copy_from_slice(&records[index]);
+        }
+        let record20_vcn = (20 * RECORD / cluster) as u64;
+        let record20_offset = (100 + (record20_vcn - 32)) as usize * cluster;
+        data[record20_offset..record20_offset + RECORD].copy_from_slice(&records[20]);
+
+        let mut volume = MemoryVolume {
+            data,
+            journal: None,
+            usn: Vec::new(),
+        };
+        let reader = MftReader::open(&mut volume).unwrap();
+        assert_eq!(reader.record_count, 32);
+        assert_eq!(reader.runs.len(), 2);
+        let (raw, errors) = read_mft_entries(&reader, &mut volume);
+        assert_eq!(errors, 0);
+        let (entries, _, _) =
+            rebase_and_filter(raw, "", &GlobSet::new::<&str>(&[])).unwrap();
+        let deep = entries.iter().find(|entry| entry.path == "deep.txt").unwrap();
+        assert_eq!(deep.file_id, "14:1");
+        assert_eq!(deep.size, 77);
+    }
+
+    #[test]
+    fn file_ids_encode_sequence_and_parse_legacy_ids() {
+        assert_eq!(file_id_for_record(7, 1), "7:1");
+        assert_eq!(usn_file_id(file_ref(0xabc, 5)), "abc:5");
+        assert_eq!(parse_file_id("7:1"), Some((7, Some(1))));
+        assert_eq!(parse_file_id("7"), Some((7, None)));
+        assert_eq!(parse_file_id("not-a-file-id"), None);
+    }
+
+    fn incremental_options(db: &Path) -> (ScanOptions, String) {
+        let mut options = ScanOptions::new(PathBuf::from("/data"), db.to_path_buf());
+        options.ntfs = true;
+        options.ntfs_incremental = true;
+        let scan_options = store::encode_scan_options_ext(
+            options.threads,
+            options.batch_size,
+            &options.excludes,
+            options.cross_mounts,
+            options.ntfs,
+            options.ntfs_incremental,
+        );
+        (options, scan_options)
+    }
+
+    fn temp_ntfs_db(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "diskdelta-ntfs-{label}-{}-{nanos}.db",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn incremental_refresh_error_does_not_commit_partial_snapshot() {
+        let db = temp_ntfs_db("incremental-error");
+        let state = NtfsState { volume_serial: 42, journal_id: 7, next_usn: 100 };
+        let (options, scan_options) = incremental_options(&db);
+        let old_id = seed_db_for_incremental(&db, &state, &scan_options);
+
+        let mut records = sample_incremental_records();
+        records[7][0..4].copy_from_slice(b"BAAD");
+        let mut volume = fixture_volume(&records);
+        volume.journal = Some(UsnJournal { id: 7, first_usn: 50, next_usn: 200 });
+        volume.usn = usn_v2(
+            0,
+            file_ref(7, 1),
+            file_ref(6, 1),
+            110,
+            USN_REASON_DATA_EXTEND,
+            "old.txt",
+        );
+
+        let result = try_incremental(&options, &mut volume, "/data", Instant::now()).unwrap();
+        assert!(result.is_none(), "refresh errors should fall back to a full scan");
+        let conn = Connection::open(&db).unwrap();
+        let latest = store::read_snapshot(&conn, None).unwrap();
+        assert_eq!(latest.id, old_id);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM snapshot", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(conn);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn incremental_rejects_usn_reference_for_reused_record_sequence() {
+        let db = temp_ntfs_db("incremental-sequence");
+        let state = NtfsState { volume_serial: 42, journal_id: 7, next_usn: 100 };
+        let (options, scan_options) = incremental_options(&db);
+        seed_db_for_incremental(&db, &state, &scan_options);
+
+        let mut records = sample_incremental_records();
+        records[7][0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
+        let mut volume = fixture_volume(&records);
+        volume.journal = Some(UsnJournal { id: 7, first_usn: 50, next_usn: 200 });
+        volume.usn = usn_v2(
+            0,
+            file_ref(7, 1),
+            file_ref(6, 1),
+            110,
+            USN_REASON_RENAME_NEW_NAME,
+            "new.txt",
+        );
+
+        let stats = try_incremental(&options, &mut volume, "/data", Instant::now())
+            .unwrap()
+            .expect("sequence mismatch should delete the stale generation");
+        let conn = Connection::open(&db).unwrap();
+        let paths: Vec<String> = conn
+            .prepare("SELECT path FROM entry WHERE snapshot_id = ?1 ORDER BY path")
+            .unwrap()
+            .query_map([stats.snapshot_id], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert!(!paths.contains(&"docs/old.txt".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"docs/new.txt".to_string()), "{paths:?}");
+        drop(conn);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn incremental_directory_refresh_does_not_wipe_unresolved_subtree() {
+        let db = temp_ntfs_db("incremental-dir");
+        let state = NtfsState { volume_serial: 42, journal_id: 7, next_usn: 100 };
+        let (options, scan_options) = incremental_options(&db);
+        let old_id = seed_db_for_incremental(&db, &state, &scan_options);
+
+        let mut records = sample_incremental_records();
+        records[6] = raw_record(
+            6,
+            FILE_RECORD_IN_USE | FILE_RECORD_DIRECTORY,
+            0,
+            &[
+                standard_info(100, 90, FILE_ATTRIBUTE_DIRECTORY),
+                file_name_attr(99, "moved", 1, 0, 0),
+            ],
+        );
+        let mut volume = fixture_volume(&records);
+        volume.journal = Some(UsnJournal { id: 7, first_usn: 50, next_usn: 200 });
+        volume.usn = usn_v2(
+            0,
+            file_ref(6, 1),
+            file_ref(5, 1),
+            110,
+            USN_REASON_RENAME_NEW_NAME,
+            "moved",
+        );
+
+        let stats = try_incremental(&options, &mut volume, "/data", Instant::now())
+            .unwrap()
+            .expect("incremental scan should still commit unrelated state safely");
+        assert_ne!(stats.snapshot_id, old_id);
+        let conn = Connection::open(&db).unwrap();
+        let paths: Vec<String> = conn
+            .prepare("SELECT path FROM entry WHERE snapshot_id = ?1 ORDER BY path")
+            .unwrap()
+            .query_map([stats.snapshot_id], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert!(paths.contains(&"docs".to_string()), "{paths:?}");
+        assert!(paths.contains(&"docs/old.txt".to_string()), "{paths:?}");
+        assert!(!paths.contains(&"moved".to_string()), "{paths:?}");
+        drop(conn);
+        let _ = fs::remove_file(&db);
     }
 }

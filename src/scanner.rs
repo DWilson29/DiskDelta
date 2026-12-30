@@ -18,6 +18,7 @@
 //!   they are statted or recorded.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -138,7 +139,7 @@ impl EntryMeta {
         EntryMeta {
             kind: entry_kind(file_type),
             size: metadata.len(),
-            allocated: allocated_size(metadata),
+            allocated: allocated_size(metadata, path),
             mtime: unix_time(metadata.modified()),
             atime: unix_time(metadata.accessed()),
             uid,
@@ -303,7 +304,7 @@ where
     let scanned_at = unix_now();
     let (sender, receiver) = sync_channel(WRITER_QUEUE_DEPTH);
     let db_path = options.db_path.clone();
-    let root_text = options.root.to_string_lossy().into_owned();
+    let root_text = encode_os_str_lossless(options.root.as_os_str());
     let scan_options = store::encode_scan_options_ext(
         options.threads,
         options.batch_size,
@@ -438,8 +439,8 @@ fn writer_loop(
                             snapshot_id,
                             entry.rel_path,
                             entry.kind,
-                            entry.size as i64,
-                            entry.allocated as i64,
+                            i64::try_from(entry.size).unwrap_or(i64::MAX),
+                            i64::try_from(entry.allocated).unwrap_or(i64::MAX),
                             entry.mtime,
                             entry.atime,
                             entry.uid,
@@ -470,7 +471,7 @@ fn writer_loop(
     // engine reads these instead of re-aggregating every entry row.
     store::write_directory_rollups(&transaction, snapshot_id)?;
 
-    let duration_ms = started.elapsed().as_millis() as i64;
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     store::finish_snapshot(
         &transaction,
         snapshot_id,
@@ -483,9 +484,18 @@ fn writer_loop(
     transaction.commit()?;
 
     // Fold the WAL back into the main file so the reported size covers the
-    // complete snapshot.
-    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    let db_bytes = fs::metadata(db_path)?.len();
+    // complete snapshot. The snapshot is already committed, so a failed
+    // checkpoint must not turn a successful scan into an error.
+    if let Err(err) = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+        eprintln!("warning: WAL checkpoint failed after snapshot commit: {err}");
+    }
+    let db_bytes = match fs::metadata(db_path) {
+        Ok(metadata) => metadata.len(),
+        Err(err) => {
+            eprintln!("warning: could not stat snapshot database: {err}");
+            0
+        }
+    };
     let elapsed = started.elapsed();
 
     Ok(ScanStats {
@@ -636,6 +646,10 @@ fn crosses_mount_boundary(
 ///
 ///   path <TAB> size_bytes <TAB> accessed_unix_seconds
 ///
+/// Paths and control characters are escaped (backslash escapes for tabs,
+/// newlines, carriage returns, backslashes, and other controls); the access
+/// time field is empty when the filesystem did not provide one.
+///
 /// Errors (permission denied, files that vanish mid-scan) are counted and
 /// reported on stderr rather than aborting the walk.
 pub fn scan_tsv(root: &Path) -> Result<u64> {
@@ -693,9 +707,13 @@ pub fn scan_tsv_with(root: &Path, excludes: &[String], cross_mounts: bool) -> Re
         } else {
             meta.size
         };
-        let accessed = meta.atime.unwrap_or(0);
+        let accessed = meta
+            .atime
+            .map(|seconds| seconds.to_string())
+            .unwrap_or_default();
+        let path_text = escape_tsv_field(&encode_os_str_lossless(path.as_os_str()));
 
-        if let Err(err) = writeln!(out, "{}\t{}\t{}", path.display(), size, accessed) {
+        if let Err(err) = writeln!(out, "{}\t{}\t{}", path_text, size, accessed) {
             // A closed pipe (for example `| head`) is a normal way to stop.
             if err.kind() == io::ErrorKind::BrokenPipe {
                 return Ok(entries);
@@ -719,13 +737,18 @@ pub fn scan_tsv_with(root: &Path, excludes: &[String], cross_mounts: bool) -> Re
 
 /// Translate a path yielded by the walk into a snapshot-relative path with `/`
 /// separators. The root itself becomes `"."`.
+///
+/// Components are encoded losslessly: valid UTF-8 is kept as-is except that
+/// `%` becomes `%25`, and bytes that are not valid UTF-8 become `%XX`. Escaping
+/// `%` in every valid component keeps the encoding unambiguous and prevents
+/// distinct non-UTF-8 names from colliding.
 fn relative_path(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
     let mut parts: Vec<String> = Vec::new();
 
     for component in relative.components() {
         match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::Normal(part) => parts.push(encode_os_str_lossless(part)),
             Component::ParentDir => parts.push("..".to_string()),
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
@@ -736,6 +759,131 @@ fn relative_path(root: &Path, path: &Path) -> String {
     } else {
         parts.join("/")
     }
+}
+
+#[cfg(unix)]
+fn push_percent_byte(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[usize::from(byte >> 4)] as char);
+    out.push(HEX[usize::from(byte & 0x0f)] as char);
+}
+
+#[cfg(windows)]
+fn push_hex4(out: &mut String, value: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push('u');
+    for shift in [12u16, 8, 4, 0] {
+        out.push(HEX[usize::from((value >> shift) & 0x0f)] as char);
+    }
+}
+
+fn push_backslash_u(out: &mut String, value: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('\\');
+    out.push('u');
+    for shift in [12u16, 8, 4, 0] {
+        out.push(HEX[usize::from((value >> shift) & 0x0f)] as char);
+    }
+}
+
+fn push_escaped_percent(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch == '%' {
+            out.push_str("%25");
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+fn encode_os_str_lossless(value: &OsStr) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = value.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match std::str::from_utf8(&bytes[index..]) {
+                Ok(rest) => {
+                    push_escaped_percent(&mut out, rest);
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let text = std::str::from_utf8(&bytes[index..index + valid])
+                            .expect("valid_up_to marks valid UTF-8");
+                        push_escaped_percent(&mut out, text);
+                        index += valid;
+                    }
+                    let invalid = err.error_len().unwrap_or(bytes.len() - index);
+                    for &byte in &bytes[index..index + invalid] {
+                        push_percent_byte(&mut out, byte);
+                    }
+                    index += invalid;
+                }
+            }
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        match value.to_str() {
+            Some(text) => {
+                let mut out = String::with_capacity(text.len());
+                push_escaped_percent(&mut out, text);
+                out
+            }
+            None => {
+                // Unpaired UTF-16 surrogates cannot appear in valid UTF-8, so
+                // encode them separately after escaping literal `%`.
+                let mut out = String::new();
+                for unit in value.encode_wide() {
+                    if unit == u16::from(b'%') {
+                        out.push_str("%25");
+                    } else if (0x20..0x7f).contains(&unit) {
+                        out.push(char::from(u8::try_from(unit).unwrap_or(b'?')));
+                    } else {
+                        push_hex4(&mut out, unit);
+                    }
+                }
+                out
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let text = value.to_string_lossy();
+        let mut out = String::with_capacity(text.len());
+        push_escaped_percent(&mut out, &text);
+        out
+    }
+}
+
+/// Escape one field for tab-separated output so filenames containing tabs,
+/// newlines, carriage returns, or backslashes cannot break or spoof rows.
+fn escape_tsv_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other if other.is_control() => push_backslash_u(
+                &mut out,
+                u16::try_from(u32::from(other)).unwrap_or(u16::MAX),
+            ),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn absolute_db_path(path: &Path) -> io::Result<PathBuf> {
@@ -804,15 +952,46 @@ fn ownership(_metadata: &fs::Metadata) -> (Option<u32>, Option<u32>) {
 /// separate: a sparse file can be terabytes apparent while occupying only a few
 /// blocks. `st_blocks` is reported in 512-byte units on Unix.
 #[cfg(unix)]
-fn allocated_size(metadata: &fs::Metadata) -> u64 {
+fn allocated_size(metadata: &fs::Metadata, _path: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
     metadata.blocks().saturating_mul(512)
 }
 
-#[cfg(not(unix))]
-fn allocated_size(metadata: &fs::Metadata) -> u64 {
-    // No portable allocated-size API here; fall back to apparent size rather
-    // than reporting a misleading zero.
+/// Windows has no allocated-size field on `Metadata`, so query the filesystem
+/// directly for the file's on-disk (compressed/sparse-aware) size.
+#[cfg(windows)]
+fn allocated_size(metadata: &fs::Metadata, path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCompressedFileSizeW(file_name: *const u16, file_size_high: *mut u32) -> u32;
+        fn SetLastError(error: u32);
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut high: u32 = 0;
+    unsafe { SetLastError(0) };
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX {
+        // INVALID_FILE_SIZE is only an error when GetLastError is non-zero;
+        // a real size of 0xFFFF_FFFF is valid. Fall back to apparent size on
+        // failure rather than reporting a misleading zero.
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error().unwrap_or(0) != 0 {
+            return metadata.len();
+        }
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn allocated_size(metadata: &fs::Metadata, _path: &Path) -> u64 {
+    // No portable allocated-size API here; fall back to apparent size.
     metadata.len()
 }
 
@@ -851,6 +1030,31 @@ mod tests {
             "a/b.txt"
         );
         assert_eq!(relative_path(root, Path::new("/data/share/./a")), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_components_are_encoded_losslessly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = Path::new("/data/share");
+        let first = Path::new("/data/share").join(OsStr::from_bytes(b"bad-\xff"));
+        let second = Path::new("/data/share").join(OsStr::from_bytes(b"bad-\xfe"));
+        let literal = Path::new("/data/share").join(OsStr::from_bytes(b"bad-%FF"));
+        let percent = Path::new("/data/share").join(OsStr::from_bytes(b"100%"));
+
+        assert_eq!(relative_path(root, &first), "bad-%FF");
+        assert_eq!(relative_path(root, &second), "bad-%FE");
+        assert_ne!(relative_path(root, &first), relative_path(root, &second));
+        assert_eq!(relative_path(root, &literal), "bad-%25FF");
+        assert_eq!(relative_path(root, &percent), "100%25");
+    }
+
+    #[test]
+    fn tsv_fields_escape_control_characters_and_backslashes() {
+        assert_eq!(escape_tsv_field("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
+        assert_eq!(escape_tsv_field("plain/path.txt"), "plain/path.txt");
     }
 
     #[test]
