@@ -106,15 +106,15 @@ fn annotate_moves(
     let old_paths: HashSet<&str> = old.totals.keys().map(String::as_str).collect();
     let new_paths: HashSet<&str> = new.totals.keys().map(String::as_str).collect();
 
-    let mut removed_by_key: HashMap<(String, u64, u64), Vec<&str>> = HashMap::new();
-    let mut added_by_key: HashMap<(String, u64, u64), Vec<&str>> = HashMap::new();
+    let mut removed_by_key: HashMap<MoveKey, Vec<&str>> = HashMap::new();
+    let mut added_by_key: HashMap<MoveKey, Vec<&str>> = HashMap::new();
 
     for path in &old_paths {
         if *path == "." || new_paths.contains(path) {
             continue;
         }
         let key = move_key(old, path);
-        if key.1 > 0 && key.2 > 0 {
+        if key.total_bytes > 0 && key.total_files > 0 {
             removed_by_key.entry(key).or_default().push(path);
         }
     }
@@ -123,7 +123,7 @@ fn annotate_moves(
             continue;
         }
         let key = move_key(new, path);
-        if key.1 > 0 && key.2 > 0 {
+        if key.total_bytes > 0 && key.total_files > 0 {
             added_by_key.entry(key).or_default().push(path);
         }
     }
@@ -170,12 +170,30 @@ fn annotate_moves(
     }
 }
 
-fn move_key(sizes: &DirectorySizes, path: &str) -> (String, u64, u64) {
-    (
-        path_name(path).to_string(),
-        *sizes.totals.get(path).unwrap_or(&0),
-        *sizes.total_files.get(path).unwrap_or(&0),
-    )
+/// Key used to recognize an unchanged directory that moved. In addition to
+/// the subtree totals it includes the directory's own totals, so a directory
+/// whose direct contents changed is never mislabeled as a pure move just
+/// because descendants happened to offset the change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MoveKey {
+    name: String,
+    total_bytes: u64,
+    total_files: u64,
+    own_bytes: u64,
+    own_files: u64,
+    own_file_bytes: u64,
+}
+
+fn move_key(sizes: &DirectorySizes, path: &str) -> MoveKey {
+    let own_bytes = *sizes.own.get(path).unwrap_or(&0);
+    MoveKey {
+        name: path_name(path).to_string(),
+        total_bytes: *sizes.totals.get(path).unwrap_or(&0),
+        total_files: *sizes.total_files.get(path).unwrap_or(&0),
+        own_bytes,
+        own_files: *sizes.own_files.get(path).unwrap_or(&0),
+        own_file_bytes: *sizes.own_file_bytes.get(path).unwrap_or(&own_bytes),
+    }
 }
 
 /// Render the top `top` changed directories as an indented tree.
@@ -216,8 +234,12 @@ pub fn render_tree(changes: &[DirChange], top: usize) -> String {
 
     for change in selection.into_iter().take(limit) {
         keep.insert(change.path.clone());
-        for ancestor in crate::ancestors(&change.path) {
-            keep.insert(ancestor);
+        let mut current = change.path.as_str();
+        while current != "." {
+            current = parent_dir(current);
+            if !keep.insert(current.to_string()) {
+                break;
+            }
         }
     }
 
@@ -240,34 +262,29 @@ pub fn render_tree(changes: &[DirChange], top: usize) -> String {
         });
     }
 
-    render_node(".", 0, &by_path, &children, &mut out);
-    out
-}
+    // Iterative pre-order traversal so deeply nested trees cannot overflow the
+    // call stack.
+    let mut stack: Vec<(&str, usize)> = vec![(".", 0)];
+    while let Some((path, depth)) = stack.pop() {
+        if let Some(change) = by_path.get(path) {
+            let indent = "  ".repeat(depth);
+            let label = if depth == 0 { path } else { path_name(path) };
+            let _ = writeln!(
+                out,
+                "{indent}{:>12}  {label}  ({} -> {})",
+                human_bytes_signed(change.delta),
+                human_bytes(change.old_bytes),
+                human_bytes(change.new_bytes),
+            );
+        }
 
-fn render_node(
-    path: &str,
-    depth: usize,
-    by_path: &HashMap<&str, &DirChange>,
-    children: &HashMap<String, Vec<String>>,
-    out: &mut String,
-) {
-    if let Some(change) = by_path.get(path) {
-        let indent = "  ".repeat(depth);
-        let label = if depth == 0 { path } else { path_name(path) };
-        let _ = writeln!(
-            out,
-            "{indent}{:>12}  {label}  ({} -> {})",
-            human_bytes_signed(change.delta),
-            human_bytes(change.old_bytes),
-            human_bytes(change.new_bytes),
-        );
-    }
-
-    if let Some(kids) = children.get(path) {
-        for kid in kids {
-            render_node(kid, depth + 1, by_path, children, out);
+        if let Some(kids) = children.get(path) {
+            for kid in kids.iter().rev() {
+                stack.push((kid.as_str(), depth + 1));
+            }
         }
     }
+    out
 }
 
 /// Render changes as CSV. `top == 0` means unlimited. The root row is included
@@ -476,6 +493,43 @@ mod tests {
         let changes = compute_changes(&old, &new);
         assert!(changes.iter().all(|change| change.moved_from.is_none()));
         assert!(changes.iter().all(|change| change.moved_to.is_none()));
+    }
+
+    #[test]
+    fn deep_tree_rendering_is_iterative() {
+        let path = vec!["a"; 10_000].join("/");
+        let old = sizes(&[(".", 10_000), (&path, 1)], &[(".", 0), (&path, 1)]);
+        let new = sizes(&[(".", 10_001), (&path, 2)], &[(".", 0), (&path, 2)]);
+        let changes = compute_changes(&old, &new);
+        let tree = render_tree(&changes, 1);
+        assert!(tree.contains("a  (0 B -> 1 B)") || tree.contains("a  (1 B -> 2 B)"), "deepest directory missing");
+    }
+
+    #[test]
+    fn moved_directory_with_changed_own_contents_is_not_hidden() {
+        // Same total bytes and file count, but the direct file bytes differ,
+        // so this is not a pure move and must remain visible as a change.
+        let old = sized_with_files(
+            &[(".", 100), ("old/thing", 100), ("old/thing/sub", 50)],
+            &[(".", 0), ("old/thing", 100), ("old/thing/sub", 50)],
+            &[(".", 1), ("old/thing", 2), ("old/thing/sub", 1)],
+        );
+        let new = sized_with_files(
+            &[(".", 100), ("new/thing", 100), ("new/thing/sub", 50)],
+            &[(".", 0), ("new/thing", 50), ("new/thing/sub", 50)],
+            &[(".", 1), ("new/thing", 2), ("new/thing/sub", 1)],
+        );
+        let changes = compute_changes(&old, &new);
+        let by_path: HashMap<&str, &DirChange> = changes
+            .iter()
+            .map(|change| (change.path.as_str(), change))
+            .collect();
+        assert!(by_path["new/thing"].moved_from.is_none());
+        assert!(by_path["old/thing"].moved_to.is_none());
+        let tree = render_tree(&changes, 10);
+        assert_eq!(tree.matches("thing").count(), 2, "{tree}");
+        assert!(tree.contains("+100 B"), "{tree}");
+        assert!(tree.contains("-100 B"), "{tree}");
     }
 
     #[test]

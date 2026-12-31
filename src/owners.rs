@@ -376,10 +376,31 @@ impl OwnerCache {
     }
 }
 
+/// Read a NUL-terminated string that `getpwuid_r`/`getgrgid_r` stored inside
+/// the caller's buffer. The scan is bounded by the buffer length instead of
+/// trusting an unbounded `CStr::from_ptr`.
+#[cfg(unix)]
+fn bounded_cstring(
+    ptr: *const libc::c_char,
+    base: *const libc::c_char,
+    buffer_len: usize,
+) -> Option<String> {
+    let offset = (ptr as usize).checked_sub(base as usize)?;
+    if offset >= buffer_len {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, buffer_len - offset) };
+    let end = bytes.iter().position(|&byte| byte == 0)?;
+    let name = std::str::from_utf8(&bytes[..end]).ok()?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 #[cfg(unix)]
 fn lookup_user(uid: u32) -> Option<String> {
-    use std::ffi::CStr;
-
     // `getpwuid_r` reports ERANGE when the buffer is too small. Start at 16 KiB
     // (covers ordinary accounts and NSS entries) and grow to a hard cap.
     let mut size = 16 * 1024;
@@ -410,12 +431,7 @@ fn lookup_user(uid: u32) -> Option<String> {
         if passwd.pw_name.is_null() {
             return None;
         }
-        let name = unsafe { CStr::from_ptr(passwd.pw_name) };
-        return name
-            .to_str()
-            .ok()
-            .filter(|name| !name.is_empty())
-            .map(str::to_string);
+        return bounded_cstring(passwd.pw_name, buffer.as_ptr(), buffer.len());
     }
 }
 
@@ -426,8 +442,6 @@ fn lookup_user(_uid: u32) -> Option<String> {
 
 #[cfg(unix)]
 fn lookup_group(gid: u32) -> Option<String> {
-    use std::ffi::CStr;
-
     let mut size = 16 * 1024;
     loop {
         let mut buffer = vec![0 as libc::c_char; size];
@@ -456,12 +470,7 @@ fn lookup_group(gid: u32) -> Option<String> {
         if group.gr_name.is_null() {
             return None;
         }
-        let name = unsafe { CStr::from_ptr(group.gr_name) };
-        return name
-            .to_str()
-            .ok()
-            .filter(|name| !name.is_empty())
-            .map(str::to_string);
+        return bounded_cstring(group.gr_name, buffer.as_ptr(), buffer.len());
     }
 }
 
@@ -475,6 +484,20 @@ mod win32 {
     use std::os::raw::c_void;
 
     pub type Psid = *mut c_void;
+
+    /// RAII owner for buffers returned by Win32 APIs that must be released with
+    /// `LocalFree`.
+    pub struct LocalMem(pub *mut c_void);
+
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -525,13 +548,16 @@ fn from_wide(buffer: &[u16]) -> String {
 fn lookup_sid(sid: &str) -> Option<String> {
     use std::ptr;
 
+    const MAX_ACCOUNT_CHARS: u32 = 32 * 1024;
+
     let sid_wide = wide(sid);
-    let mut psid: win32::Psid = ptr::null_mut();
-    if unsafe { win32::ConvertStringSidToSidW(sid_wide.as_ptr(), &mut psid) } == 0
-        || psid.is_null()
+    let mut raw_psid: win32::Psid = ptr::null_mut();
+    if unsafe { win32::ConvertStringSidToSidW(sid_wide.as_ptr(), &mut raw_psid) } == 0
+        || raw_psid.is_null()
     {
         return None;
     }
+    let psid = win32::LocalMem(raw_psid);
 
     let mut name_len: u32 = 0;
     let mut domain_len: u32 = 0;
@@ -542,7 +568,7 @@ fn lookup_sid(sid: &str) -> Option<String> {
     unsafe {
         win32::LookupAccountSidW(
             ptr::null(),
-            psid,
+            psid.0,
             ptr::null_mut(),
             &mut name_len,
             ptr::null_mut(),
@@ -551,19 +577,18 @@ fn lookup_sid(sid: &str) -> Option<String> {
         );
     }
 
-    if name_len == 0 {
-        unsafe {
-            win32::LocalFree(psid);
-        }
+    if name_len == 0 || name_len > MAX_ACCOUNT_CHARS || domain_len > MAX_ACCOUNT_CHARS {
         return None;
     }
 
-    let mut name = vec![0u16; name_len as usize];
-    let mut domain = vec![0u16; domain_len.max(1) as usize];
+    let name_capacity = usize::try_from(name_len).ok()?;
+    let domain_capacity = usize::try_from(domain_len.max(1)).ok()?;
+    let mut name = vec![0u16; name_capacity];
+    let mut domain = vec![0u16; domain_capacity];
     let resolved = unsafe {
         win32::LookupAccountSidW(
             ptr::null(),
-            psid,
+            psid.0,
             name.as_mut_ptr(),
             &mut name_len,
             if domain_len == 0 {
@@ -575,9 +600,6 @@ fn lookup_sid(sid: &str) -> Option<String> {
             &mut sid_type,
         )
     };
-    unsafe {
-        win32::LocalFree(psid);
-    }
 
     if resolved == 0 {
         return None;
@@ -624,7 +646,7 @@ pub(crate) fn file_owner_sid(path: &Path) -> Option<String> {
     let mut group: win32::Psid = ptr::null_mut();
     let mut dacl: win32::Psid = ptr::null_mut();
     let mut sacl: win32::Psid = ptr::null_mut();
-    let mut descriptor: win32::Psid = ptr::null_mut();
+    let mut raw_descriptor: win32::Psid = ptr::null_mut();
 
     let status = unsafe {
         win32::GetNamedSecurityInfoW(
@@ -635,40 +657,35 @@ pub(crate) fn file_owner_sid(path: &Path) -> Option<String> {
             &mut group,
             &mut dacl,
             &mut sacl,
-            &mut descriptor,
+            &mut raw_descriptor,
         )
     };
+    // Freed on every return path, including failures.
+    let _descriptor = win32::LocalMem(raw_descriptor);
 
     if status != ERROR_SUCCESS || owner.is_null() {
-        if !descriptor.is_null() {
-            unsafe {
-                win32::LocalFree(descriptor);
-            }
-        }
         return None;
     }
 
-    let mut string_sid: *mut u16 = ptr::null_mut();
-    let converted = unsafe { win32::ConvertSidToStringSidW(owner, &mut string_sid) };
-    let result = if converted == 0 || string_sid.is_null() {
-        None
-    } else {
-        let mut length = 0usize;
-        while unsafe { *string_sid.add(length) } != 0 {
-            length += 1;
-        }
-        let slice = unsafe { std::slice::from_raw_parts(string_sid, length) };
-        Some(String::from_utf16_lossy(slice))
-    };
-
-    unsafe {
-        if !string_sid.is_null() {
-            win32::LocalFree(string_sid as win32::Psid);
-        }
-        win32::LocalFree(descriptor);
+    let mut raw_string_sid: *mut u16 = ptr::null_mut();
+    let converted = unsafe { win32::ConvertSidToStringSidW(owner, &mut raw_string_sid) };
+    if converted == 0 || raw_string_sid.is_null() {
+        return None;
     }
+    let _string_sid = win32::LocalMem(raw_string_sid as win32::Psid);
 
-    result
+    // A SID string is short (well under 256 UTF-16 units); cap the scan so a
+    // malformed or unterminated buffer cannot run away.
+    const MAX_SID_CHARS: usize = 256;
+    let mut length = 0usize;
+    while length < MAX_SID_CHARS && unsafe { *raw_string_sid.add(length) } != 0 {
+        length += 1;
+    }
+    if length == MAX_SID_CHARS {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(raw_string_sid, length) };
+    Some(String::from_utf16_lossy(slice))
 }
 
 #[cfg(not(windows))]
@@ -684,12 +701,88 @@ fn ldap_lookup_group(config: &LdapConfig, gid: u32) -> Option<String> {
     ldap_lookup(config, &format!("(gidNumber={gid})"), &["cn"])
 }
 
+fn ldap_lookup_timeout() -> std::time::Duration {
+    const DEFAULT_SECONDS: u64 = 10;
+    let seconds = std::env::var("DISKDELTA_LDAP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(DEFAULT_SECONDS);
+    std::time::Duration::from_secs(seconds)
+}
+
+fn run_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Output, Stdio};
+    use std::time::Instant;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    // On timeout the child was killed; detach the readers rather than
+    // joining, since a descendant that inherited the pipes could otherwise
+    // keep them open past the deadline.
+    let Some(status) = status else {
+        return None;
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Some(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn ldap_lookup(config: &LdapConfig, filter: &str, attributes: &[&str]) -> Option<String> {
     use std::process::Command;
 
     let program = std::env::var_os("DISKDELTA_LDAPSEARCH")
         .unwrap_or_else(|| std::ffi::OsString::from("ldapsearch"));
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("-LLL")
         .arg("-x")
         .arg("-H")
@@ -697,9 +790,8 @@ fn ldap_lookup(config: &LdapConfig, filter: &str, attributes: &[&str]) -> Option
         .arg("-b")
         .arg(&config.base)
         .arg(filter)
-        .args(attributes)
-        .output()
-        .ok()?;
+        .args(attributes);
+    let output = run_with_timeout(command, ldap_lookup_timeout())?;
 
     if !output.status.success() {
         return None;
@@ -709,11 +801,72 @@ fn ldap_lookup(config: &LdapConfig, filter: &str, attributes: &[&str]) -> Option
     ldif_first_value(&text, attributes)
 }
 
+/// Unfold RFC 2849 continuation lines (a newline followed by one space).
+fn unfold_ldif(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        if let Some(rest) = raw.strip_prefix(' ') {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(rest);
+            } else {
+                lines.push(rest.to_string());
+            }
+        } else {
+            lines.push(raw.to_string());
+        }
+    }
+    lines
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut output = Vec::new();
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    let mut padding = 0usize;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding > 0 {
+            return None;
+        }
+        let sextet = u32::from(value(byte)?);
+        buffer = (buffer << 6) | sextet;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 6 {
+        return None;
+    }
+    Some(output)
+}
+
 /// Return the first requested attribute from the first LDIF entry.
 fn ldif_first_value(text: &str, attributes: &[&str]) -> Option<String> {
     let mut values: HashMap<String, String> = HashMap::new();
 
-    for line in text.lines() {
+    for line in unfold_ldif(text) {
         let line = line.trim_end();
         if line.is_empty() {
             if !values.is_empty() {
@@ -721,20 +874,29 @@ fn ldif_first_value(text: &str, attributes: &[&str]) -> Option<String> {
             }
             continue;
         }
-        // Comments, the DN line, and folded continuation lines are not values
-        // we need for a simple account lookup.
-        if line.starts_with('#') || line.starts_with(' ') {
+        if line.starts_with('#') {
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
         if value.is_empty() || name == "dn" || name == "version" {
             continue;
         }
-        values.entry(name).or_insert_with(|| value.to_string());
+        let decoded = if let Some(encoded) = value.strip_prefix(':') {
+            let Some(bytes) = decode_base64(encoded.trim()) else {
+                continue;
+            };
+            String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        } else {
+            value.trim().to_string()
+        };
+        if decoded.is_empty() {
+            continue;
+        }
+        values.entry(name).or_insert(decoded);
     }
 
     attributes.iter().find_map(|attribute| {
@@ -867,6 +1029,36 @@ mod tests {
         assert_eq!(owner.uid, Some(1000));
         assert_eq!(owner.gid, Some(20));
         assert_eq!(owner.team.as_deref(), Some("Finance"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ldap_command_times_out_and_is_killed() {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg("sleep 30");
+        let started = std::time::Instant::now();
+        let output = run_with_timeout(command, std::time::Duration::from_millis(100));
+        assert!(output.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn ldif_parser_unfolds_continuations_and_decodes_base64() {
+        let folded = "dn: uid=alice,dc=example,dc=com\nuid: alice\ncn: Alice Exa\n mple\n\ndn: uid=bob,dc=example,dc=com\nuid: bob\n";
+        assert_eq!(
+            ldif_first_value(folded, &["cn"]).as_deref(),
+            Some("Alice Example")
+        );
+
+        let encoded = "dn: uid=alice,dc=example,dc=com\nuid:: YWxpY2U=\ncn:: QWxpY2UgRXhh\n bXBsZQ==\n\n";
+        assert_eq!(
+            ldif_first_value(encoded, &["uid"]).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            ldif_first_value(encoded, &["cn"]).as_deref(),
+            Some("Alice Example")
+        );
     }
 
     #[test]

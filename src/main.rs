@@ -312,6 +312,14 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
 
         match text {
             Some("-h") | Some("--help") => return Ok(Command::Help),
+            Some("--") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "error: -- requires a directory".to_string())?;
+                set_once(&mut root, PathBuf::from(value), "directory")?;
+                index += 2;
+                continue;
+            }
             Some("--out") | Some("-o") | Some("--db") => {
                 let value = take_value(args, &mut index, "--out")?;
                 set_once(&mut out, PathBuf::from(value), "output")?;
@@ -2032,25 +2040,42 @@ fn run_alert(command: AlertCommand) -> Result<(), String> {
     Ok(())
 }
 
+fn alert_fingerprint(report: &baseline::BaselineReport) -> String {
+    let mut key = String::new();
+    for group in report.groups.iter().filter(|group| group.exceeded) {
+        key.push_str(&format!(
+            "{}:{}:{}:{};",
+            group.name, group.latest_delta, group.current_bytes, group.baseline_rate_per_day
+        ));
+    }
+    key
+}
+
 fn evaluate_watch_alert(
     out: &std::path::Path,
     options: &BaselineOptions,
     alerts: &AlertOptions,
     owners: &mut OwnerCache,
+    last_alert_key: &mut Option<String>,
 ) -> Result<Option<alerts::DeliverySummary>, String> {
     let connection = store::open_read(out)
         .map_err(|err| format!("{}: {err}", out.display()))?;
-    let report = match baseline::compute_with_cache(&connection, None, options, owners) {
-        Ok(report) => report,
-        Err(err) if err.to_string().contains("requires at least 3 snapshots") => return Ok(None),
+    let report = match baseline::compute_with_cache_optional(&connection, None, options, owners) {
+        Ok(Some(report)) => report,
+        Ok(None) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
     if report.above_baseline() == 0 {
+        *last_alert_key = None;
         return Ok(None);
     }
-    alerts::deliver(&report, alerts)
-        .map(Some)
-        .map_err(|err| err.to_string())
+    let key = alert_fingerprint(&report);
+    if last_alert_key.as_deref() == Some(key.as_str()) {
+        return Ok(None);
+    }
+    let summary = alerts::deliver(&report, alerts).map_err(|err| err.to_string())?;
+    *last_alert_key = Some(key);
+    Ok(Some(summary))
 }
 
 fn run_watch(command: WatchCommand) -> Result<(), String> {
@@ -2096,8 +2121,10 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
     let mut run = 0u64;
     let mut failures = 0u64;
     let mut alert_failures = 0u64;
+    let mut last_alert_key: Option<String> = None;
     loop {
         run += 1;
+        let mut failed_this_run = false;
         match &command.runs {
             Some(total) => eprintln!("watch: scan {run}/{total} starting"),
             None => eprintln!("watch: scan {run} starting"),
@@ -2112,6 +2139,7 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
                         &baseline_options,
                         &alert_options,
                         &mut alert_owners,
+                        &mut last_alert_key,
                     ) {
                         Ok(Some(summary)) => eprintln!(
                             "watch: alert sent for {} above-baseline group(s) to {}",
@@ -2120,6 +2148,7 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
                         ),
                         Ok(None) => {}
                         Err(err) => {
+                            failed_this_run = true;
                             alert_failures += 1;
                             eprintln!("watch: scan {run} alert failed: {err}");
                         }
@@ -2127,6 +2156,7 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
                 }
             }
             Err(err) => {
+                failed_this_run = true;
                 failures += 1;
                 eprintln!("watch: scan {run} failed: {err}");
             }
@@ -2137,11 +2167,16 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
                 break;
             }
         }
+        let sleep_seconds = if failed_this_run {
+            command.interval_seconds.min(5)
+        } else {
+            command.interval_seconds
+        };
         eprintln!(
             "watch: sleeping {} before the next scan",
-            schedule::format_duration(command.interval_seconds)
+            schedule::format_duration(sleep_seconds)
         );
-        thread::sleep(Duration::from_secs(command.interval_seconds));
+        thread::sleep(Duration::from_secs(sleep_seconds));
     }
 
     if failures > 0 && alert_failures > 0 {
@@ -2157,6 +2192,15 @@ fn run_watch(command: WatchCommand) -> Result<(), String> {
     }
 }
 
+fn schedule_path(path: &std::path::Path, label: &str) -> Result<String, String> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        format!(
+            "error: {label} path is not valid UTF-8 and cannot be embedded in scheduler config: {}",
+            path.display()
+        )
+    })
+}
+
 fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
     if command.scan.ntfs_image.is_none() && !command.scan.root.is_dir() {
         return Err(format!("{} is not a directory", command.scan.root.display()));
@@ -2167,12 +2211,15 @@ fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
         .clone()
         .ok_or_else(|| "schedule requires --out <snapshot.db>".to_string())?;
 
-    let mut args = vec![
-        "scan".to_string(),
-        command.scan.root.to_string_lossy().into_owned(),
-        "--out".to_string(),
-        out.to_string_lossy().into_owned(),
-    ];
+    let root_text = schedule_path(&command.scan.root, "root")?;
+    let out_text = schedule_path(&out, "--out")?;
+    let mut args = vec!["scan".to_string()];
+    if root_text.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(root_text);
+    args.push("--out".to_string());
+    args.push(out_text);
     if let Some(threads) = command.scan.threads {
         args.push("--threads".to_string());
         args.push(threads.to_string());
@@ -2196,7 +2243,7 @@ fn run_schedule(command: ScheduleCommand) -> Result<(), String> {
     }
     if let Some(image) = &command.scan.ntfs_image {
         args.push("--ntfs-image".to_string());
-        args.push(image.to_string_lossy().into_owned());
+        args.push(schedule_path(image, "--ntfs-image")?);
     }
 
     let spec = ScheduleSpec {
@@ -2405,6 +2452,27 @@ mod tests {
         match command {
             Command::Scan(scan) => {
                 assert_eq!(scan.excludes, vec!["*.tmp", "node_modules"]);
+                assert!(scan.cross_mounts);
+            }
+            _ => panic!("expected scan"),
+        }
+    }
+
+    #[test]
+    fn scan_double_dash_allows_leading_dash_paths_and_keeps_options() {
+        let command = parse_command(&os(&[
+            "scan",
+            "--out",
+            "snap.db",
+            "--",
+            "-odd-root",
+            "--cross-mounts",
+        ]))
+        .unwrap();
+        match command {
+            Command::Scan(scan) => {
+                assert_eq!(scan.root, PathBuf::from("-odd-root"));
+                assert_eq!(scan.out, Some(PathBuf::from("snap.db")));
                 assert!(scan.cross_mounts);
             }
             _ => panic!("expected scan"),

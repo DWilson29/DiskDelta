@@ -130,6 +130,11 @@ diskdelta scan /data/share | head
 # path    size_bytes    accessed_unix_seconds
 ```
 
+Snapshot-relative paths encode non-UTF-8 bytes losslessly (`%XX`, with literal `%` escaped as
+`%25`) so distinct names cannot collide. TSV paths escape backslash and control characters
+(`\t`, `\n`, `\r`, `\uXXXX`), and the access time column is empty when the filesystem does not
+report one.
+
 Options:
 
 | Option | Meaning |
@@ -329,17 +334,21 @@ owner,uid,resolved,top_dir,files,apparent_bytes,allocated_bytes,team
 ```
 
 Snapshot metadata and atime warnings go to stderr in CSV mode, so stdout stays machine-readable.
-Only regular files are counted. Reclaimable capacity uses allocated bytes, because sparse files
-can be much larger apparent than the blocks they occupy; if a snapshot has no allocated sizes
-(for example an older or non-Unix snapshot), the report falls back to apparent bytes and says so.
+CSV fields that begin with `=`, `+`, `-`, or `@` are prefixed with an apostrophe so spreadsheet
+software does not interpret file or owner names as formulas. Only regular files are counted.
+Reclaimable capacity uses allocated bytes, because sparse files can be much larger apparent than
+the blocks they occupy; if a snapshot has no allocated sizes (for example a version-2 database),
+the report falls back to apparent bytes and says so.
 
 **Staleness is measured at the snapshot's scan time**, not at report time. A snapshot taken a
 year ago keeps the meaning it had when it was written.
 
-**Access-time caveat.** Many filesystems mount with `noatime` or `relatime`, which makes atime
-unreliable. On Linux the report checks `/proc/mounts` for the snapshot root's mount options; on
-other platforms it compares atime and mtime across the sampled files. Unless `--time-field atime`
-is forced, it falls back to mtime when atime looks unreliable and prints the reason in the report.
+**Access-time caveat.** Many filesystems mount with `noatime`, `relatime`, or `nodiratime`, which
+makes atime unreliable. On Linux the report checks `/proc/mounts` for the snapshot root's mount
+options, and on macOS it checks `getmntinfo` for `noatime`; other platforms compare atime and
+mtime across the sampled files (Windows additionally notes that last-access updates are often
+deferred or disabled). Unless `--time-field atime` is forced, it falls back to mtime when atime
+looks unreliable and prints the reason in the report.
 The roadmap calls this out because silently labeling live data as stale would damage trust in the
 tool.
 
@@ -353,7 +362,8 @@ machine-readable.
 
 Owners are resolved once per distinct identity and cached. On Unix, UIDs and GIDs resolve through
 the system user and group databases; when an account is missing, `--ldap-uri`/`--ldap-base` can
-opt in to an `ldapsearch` fallback (set `DISKDELTA_LDAPSEARCH` to use a specific client binary).
+opt in to an `ldapsearch` fallback (set `DISKDELTA_LDAPSEARCH` to use a specific client binary and
+`DISKDELTA_LDAP_TIMEOUT_SECS` to change the 10-second timeout).
 Windows SIDs use the OS account lookup on Windows. An identity with no account entry is shown as
 `uid:<n> [unresolved]` or `sid:<sid> [unresolved]`, keeping orphaned data visible as its own
 cleanup target.
@@ -399,19 +409,24 @@ ok      60.0 GB  +200.0 KB  +200.0 KB/day  +100.0 KB/day   2.00x  data/cache
 The method is intentionally simple and fully configurable:
 
 1. The newest snapshot (or `--id`) is the current snapshot.
-2. Up to `--window` preceding snapshots (default 5) are loaded in order as history. At least two
-   preceding snapshots are required, so a baseline needs at least three snapshots.
+2. Up to `--window` preceding snapshots (default 5) for the same root and host are loaded in
+   order as history. At least two preceding snapshots are required, so a baseline needs at least
+   three snapshots.
 3. Growth for each consecutive interval is normalized to bytes per day using the snapshots'
-   `scanned_at` timestamps, so irregular scan schedules do not distort rates.
+   `scanned_at` timestamps, so irregular scan schedules do not distort rates. Intervals with
+   non-monotonic timestamps are skipped rather than inflated to a one-second interval.
 4. Each group's baseline is the arithmetic mean of its historical interval rates. The latest
    interval is compared with `baseline * multiplier`.
 5. A group is marked `ABOVE` only when the latest growth is both greater than that threshold and
-   strictly greater than `--min-growth`. When the baseline is zero or negative, any positive latest
-   growth clears the rate threshold and is governed by the minimum-growth guard.
+   strictly greater than `--min-growth`. A zero or negative historical baseline does not flag
+   growth as above baseline.
 
 Directory grouping reads the per-directory rollups, so it stays fast on large snapshots. Owner
-grouping aggregates regular files by identity and uses the same cached resolver, `--team-map`, and
-optional LDAP lookup as `stale`. Rows sort flagged groups first, then by latest growth.
+grouping aggregates regular files by stored identity (SID, or UID/GID) before applying labels, so
+two identities that resolve to the same display name remain separate. It uses the same cached
+resolver, `--team-map`, and optional LDAP lookup as `stale`. Rows sort flagged groups first, then by
+latest growth. CSV fields that could be interpreted as spreadsheet formulas are neutralized with a
+leading apostrophe.
 
 Options:
 
@@ -505,8 +520,10 @@ watch: sleeping 24h before the next scan
 When alert destination flags are given to `watch`, each successful scan also evaluates the
 baseline (using the same `--group-by`, `--window`, `--multiplier`, `--min-growth`, `--team-map`,
 and LDAP options as `baseline`) and delivers an alert once at least three snapshots exist and a
-group is above baseline. Alert failures are logged and counted without aborting the watch loop, and
-the final exit status is nonzero if any delivery failed.
+group is above baseline. Repeated identical above-baseline results are suppressed until the
+flagged groups or their growth change. Alert failures are logged and counted without aborting the
+watch loop, and the final exit status is nonzero if any delivery failed. After a failed scan or
+alert delivery, `watch` retries sooner (at most 5 seconds) instead of waiting the full interval.
 
 For unattended operation, prefer a host scheduler over a long-lived foreground process: if the
 host reboots, a cron entry, systemd timer, or Task Scheduler task keeps running without a manual
@@ -535,12 +552,14 @@ diskdelta schedule C:\Data\Share --out C:\ProgramData\DiskDelta\snapshots.db ^
 Without `--output-dir`, the generated configuration is printed to stdout. A single-file format
 (cron or Task Scheduler) prints just the file contents, so it can be redirected; systemd prints
 its service and timer with filename headers. With `--output-dir`, files are written and their
-paths are printed.
+paths are printed; existing files are never overwritten (the command fails instead). Paths and
+arguments containing control characters such as newlines are rejected when generating scheduler
+configuration, and `%` characters are escaped in cron commands.
 
 | Option | Meaning |
 |---|---|
 | `--every <interval>` | Scan cadence; required for systemd and Task Scheduler |
-| `--cron <expr>` | Explicit five-field cron expression or `@macro` (cron format only) |
+| `--cron <expr>` | Explicit validated five-field cron expression or documented `@macro` (`@reboot`, `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`; cron format only) |
 | `--format <name>` | `cron`, `systemd`, or `task-scheduler` (default: platform-appropriate) |
 | `--name <name>` | Unit/file/task name prefix (default `diskdelta`; letters, digits, `.`, `_`, `-`) |
 | `--binary <path>` | Binary to invoke (default: path of the running `diskdelta` executable) |
@@ -619,7 +638,7 @@ diskdelta gen /tmp/diskdelta-tree --files 1M --depth 6 --seed 42
 | `--depth <n>` | Maximum directory depth (default 6) |
 | `--seed <n>` | Deterministic PRNG seed (default 42) |
 | `--max-size <bytes>` | Cap for the largest files (default 64 MB) |
-| `--force` | Allow generation into a non-empty directory |
+| `--force` | Replace the contents of an existing non-empty target directory |
 
 Counts and sizes accept `k`, `M`, `G`, and `T` suffixes (powers of 1000). File contents are not
 written; each file is sized with `set_len`, which is fast and sufficient for metadata scanning.

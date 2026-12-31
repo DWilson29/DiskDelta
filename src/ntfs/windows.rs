@@ -52,6 +52,7 @@ extern "system" {
         new_pointer: *mut i64,
         move_method: u32,
     ) -> i32;
+    fn GetFileSizeEx(file: *mut c_void, file_size: *mut i64) -> i32;
     fn CloseHandle(object: *mut c_void) -> i32;
     fn GetLastError() -> u32;
 }
@@ -61,6 +62,7 @@ struct AlignedBlock([u8; BLOCK_SIZE]);
 
 struct WindowsVolume {
     handle: *mut c_void,
+    size: u64,
     cache: Option<(u64, Box<AlignedBlock>)>,
 }
 
@@ -99,8 +101,22 @@ pub(super) fn open_volume(device: &str) -> Result<Box<dyn NtfsVolume>> {
     if handle.is_null() || handle as isize == -1 {
         return Err(last_error(&format!("could not open raw volume {device}")));
     }
+    let mut size = 0i64;
+    let ok = unsafe { GetFileSizeEx(handle, &mut size) };
+    if ok == 0 || size <= 0 {
+        let err: crate::Error = if ok == 0 {
+            last_error("GetFileSizeEx on raw volume")
+        } else {
+            "raw volume has an invalid size".into()
+        };
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Err(err);
+    }
     Ok(Box::new(WindowsVolume {
         handle,
+        size: size as u64,
         cache: None,
     }))
 }
@@ -112,9 +128,17 @@ impl WindowsVolume {
                 return Ok(());
             }
         }
+        let remaining = self
+            .size
+            .checked_sub(block_offset)
+            .filter(|remaining| *remaining > 0)
+            .ok_or("read past the end of the raw volume")?;
+        let read_len = remaining.min(BLOCK_SIZE as u64) as usize;
+        let distance = i64::try_from(block_offset)
+            .map_err(|_| "raw volume offset exceeds i64::MAX")?;
         let mut block = Box::new(AlignedBlock([0u8; BLOCK_SIZE]));
         let moved = unsafe {
-            SetFilePointerEx(self.handle, block_offset as i64, ptr::null_mut(), 0)
+            SetFilePointerEx(self.handle, distance, ptr::null_mut(), 0)
         };
         if moved == 0 {
             return Err(last_error("SetFilePointerEx on raw volume"));
@@ -124,7 +148,7 @@ impl WindowsVolume {
             ReadFile(
                 self.handle,
                 block.0.as_mut_ptr() as *mut c_void,
-                BLOCK_SIZE as u32,
+                read_len as u32,
                 &mut read,
                 ptr::null_mut(),
             )
@@ -132,7 +156,7 @@ impl WindowsVolume {
         if ok == 0 {
             return Err(last_error("ReadFile on raw volume"));
         }
-        if read as usize != BLOCK_SIZE {
+        if read as usize != read_len {
             return Err("short read from raw volume".into());
         }
         self.cache = Some((block_offset, block));
@@ -142,6 +166,12 @@ impl WindowsVolume {
 
 impl NtfsVolume for WindowsVolume {
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(buffer.len() as u64)
+            .ok_or("raw volume read overflow")?;
+        if end > self.size {
+            return Err("read past the end of the raw volume".into());
+        }
         let mut filled = 0usize;
         let mut cursor = offset;
         while filled < buffer.len() {
@@ -178,8 +208,9 @@ impl NtfsVolume for WindowsVolume {
                 "could not query the USN journal (create it with `fsutil usn createjournal`)",
             ));
         }
-        if returned < 24 {
-            return Err("short FSCTL_QUERY_USN_JOURNAL response".into());
+        let returned = returned as usize;
+        if returned < 24 || returned > output.len() {
+            return Err("invalid FSCTL_QUERY_USN_JOURNAL response length".into());
         }
         Ok(UsnJournal {
             id: u64::from_le_bytes(output[0..8].try_into().unwrap()),
@@ -223,10 +254,10 @@ impl NtfsVolume for WindowsVolume {
             }
             return Err(last_error("FSCTL_READ_USN_JOURNAL failed"));
         }
-        if returned < 8 {
-            return Err("short FSCTL_READ_USN_JOURNAL response".into());
-        }
         let returned = returned as usize;
+        if returned < 8 || returned > output.len() {
+            return Err("invalid FSCTL_READ_USN_JOURNAL response length".into());
+        }
         let next_usn = i64::from_le_bytes(output[0..8].try_into().unwrap());
         let records = parse_usn_records(&output[8..returned])?;
         Ok(UsnChunk { next_usn, records })

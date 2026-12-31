@@ -99,7 +99,8 @@ pub struct BaselineGroup {
     /// Latest rate divided by the baseline rate, when the baseline is positive.
     pub ratio: Option<f64>,
     /// Whether this group exceeded both the multiplier threshold and the
-    /// minimum absolute growth guard.
+    /// minimum absolute growth guard. A non-positive historical baseline never
+    /// flags: there is no meaningful growth rate to compare against.
     pub exceeded: bool,
 }
 
@@ -142,6 +143,17 @@ pub fn compute(
     compute_with_cache(conn, current_id, options, &mut cache)
 }
 
+/// Build a baseline report using the default owner resolver, returning `None`
+/// when fewer than three same-root snapshots exist instead of an error.
+pub fn compute_optional(
+    conn: &Connection,
+    current_id: Option<i64>,
+    options: &BaselineOptions,
+) -> Result<Option<BaselineReport>> {
+    let mut cache = OwnerCache::new();
+    compute_with_cache_optional(conn, current_id, options, &mut cache)
+}
+
 /// Build a baseline report using a caller-supplied owner resolver (for a team
 /// map or optional LDAP lookup).
 pub fn compute_with_cache(
@@ -150,6 +162,41 @@ pub fn compute_with_cache(
     options: &BaselineOptions,
     cache: &mut OwnerCache,
 ) -> Result<BaselineReport> {
+    match compute_outcome(conn, current_id, options, cache)? {
+        BaselineOutcome::Ready(report) => Ok(report),
+        BaselineOutcome::NotEnough(found) => Err(format!(
+            "baseline requires at least 3 snapshots (the current snapshot plus 2 earlier ones); \
+             found {found}"
+        )
+        .into()),
+    }
+}
+
+/// Typed alternative to matching the error text: returns `Ok(None)` when the
+/// database has fewer than three snapshots for the current snapshot's root.
+pub fn compute_with_cache_optional(
+    conn: &Connection,
+    current_id: Option<i64>,
+    options: &BaselineOptions,
+    cache: &mut OwnerCache,
+) -> Result<Option<BaselineReport>> {
+    Ok(match compute_outcome(conn, current_id, options, cache)? {
+        BaselineOutcome::Ready(report) => Some(report),
+        BaselineOutcome::NotEnough(_) => None,
+    })
+}
+
+enum BaselineOutcome {
+    Ready(BaselineReport),
+    NotEnough(usize),
+}
+
+fn compute_outcome(
+    conn: &Connection,
+    current_id: Option<i64>,
+    options: &BaselineOptions,
+    cache: &mut OwnerCache,
+) -> Result<BaselineOutcome> {
     if options.window < 2 {
         return Err("baseline window must be at least 2 snapshots".into());
     }
@@ -158,14 +205,9 @@ pub fn compute_with_cache(
     }
 
     let current = store::read_snapshot(conn, current_id)?;
-    let mut historical = load_historical_snapshots(conn, current.id, options.window)?;
+    let mut historical = load_historical_snapshots(conn, &current, options.window)?;
     if historical.len() < 2 {
-        return Err(format!(
-            "baseline requires at least 3 snapshots (the current snapshot plus 2 earlier ones); \
-             found {}",
-            historical.len() + 1
-        )
-        .into());
+        return Ok(BaselineOutcome::NotEnough(historical.len() + 1));
     }
     historical.reverse();
 
@@ -182,12 +224,21 @@ pub fn compute_with_cache(
     });
 
     let baseline_snapshot_ids = historical.iter().map(|meta| meta.id).collect::<Vec<_>>();
-    let baseline_intervals = historical.len() - 1;
+    // Clock adjustments can make scanned_at go backwards. Such intervals carry
+    // no usable elapsed time, so skip them instead of clamping to one second
+    // and inflating rates.
+    let historical_intervals: Vec<(usize, usize, i64)> = (0..historical.len() - 1)
+        .filter_map(|index| {
+            positive_elapsed_seconds(points[index], points[index + 1])
+                .map(|seconds| (index, index + 1, seconds))
+        })
+        .collect();
+    let baseline_intervals = historical_intervals.len();
     let latest_elapsed_seconds =
-        elapsed_seconds(points[points.len() - 2], points[points.len() - 1]);
+        positive_elapsed_seconds(points[points.len() - 2], points[points.len() - 1]).unwrap_or(0);
 
-    let values = match options.group_by {
-        GroupBy::Directory => load_directory_series(conn, &points)?,
+    let values: Vec<(String, Vec<u64>)> = match options.group_by {
+        GroupBy::Directory => load_directory_series(conn, &points)?.into_iter().collect(),
         GroupBy::Owner => load_owner_series(conn, &points, cache)?,
     };
 
@@ -196,16 +247,23 @@ pub fn compute_with_cache(
         let previous_bytes = *series.get(series.len() - 2).unwrap_or(&0);
         let current_bytes = *series.last().unwrap_or(&0);
         let latest_delta = current_bytes as i128 - previous_bytes as i128;
-        let latest_rate_per_day = latest_delta as f64 / days(latest_elapsed_seconds);
+        let latest_rate_per_day = if latest_elapsed_seconds > 0 {
+            latest_delta as f64 / days(latest_elapsed_seconds)
+        } else {
+            0.0
+        };
 
         let mut baseline_sum = 0.0f64;
-        for index in 0..baseline_intervals {
-            let from = *series.get(index).unwrap_or(&0);
-            let to = *series.get(index + 1).unwrap_or(&0);
-            let seconds = elapsed_seconds(points[index], points[index + 1]);
+        for &(from_index, to_index, seconds) in &historical_intervals {
+            let from = *series.get(from_index).unwrap_or(&0);
+            let to = *series.get(to_index).unwrap_or(&0);
             baseline_sum += (to as i128 - from as i128) as f64 / days(seconds);
         }
-        let baseline_rate_per_day = baseline_sum / baseline_intervals as f64;
+        let baseline_rate_per_day = if baseline_intervals == 0 {
+            0.0
+        } else {
+            baseline_sum / baseline_intervals as f64
+        };
         let threshold_rate_per_day = if baseline_rate_per_day > 0.0 {
             baseline_rate_per_day * options.multiplier
         } else {
@@ -218,6 +276,7 @@ pub fn compute_with_cache(
         };
         let exceeded = latest_delta > 0
             && (latest_delta as u128) > options.min_growth_bytes as u128
+            && baseline_rate_per_day > 0.0
             && latest_rate_per_day > threshold_rate_per_day;
 
         groups.push(BaselineGroup {
@@ -241,7 +300,7 @@ pub fn compute_with_cache(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    Ok(BaselineReport {
+    Ok(BaselineOutcome::Ready(BaselineReport {
         snapshot_id: current.id,
         root: current.root,
         scanned_at: current.scanned_at,
@@ -253,22 +312,27 @@ pub fn compute_with_cache(
         min_growth_bytes: options.min_growth_bytes,
         latest_elapsed_seconds,
         groups,
-    })
+    }))
 }
 
 fn load_historical_snapshots(
     conn: &Connection,
-    current_id: i64,
+    current: &SnapshotMeta,
     limit: usize,
 ) -> Result<Vec<SnapshotMeta>> {
+    // Only compare snapshots of the same tree (and host, when recorded) so a
+    // database holding multiple roots does not mix unrelated histories.
+    let host = current.host.as_deref();
     let mut statement = conn.prepare(
         "SELECT id FROM snapshot
-          WHERE id < ?1
+          WHERE id < ?1 AND root = ?2
+            AND (?3 IS NULL OR host IS NULL OR host = ?3)
           ORDER BY id DESC
-          LIMIT ?2",
+          LIMIT ?4",
     )?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let ids = statement
-        .query_map(rusqlite::params![current_id, limit as i64], |row| {
+        .query_map(rusqlite::params![current.id, current.root, host, limit], |row| {
             row.get::<_, i64>(0)
         })?
         .collect::<std::result::Result<Vec<i64>, _>>()?;
@@ -281,18 +345,12 @@ fn load_historical_snapshots(
 }
 
 fn days(seconds: i64) -> f64 {
-    // Rapid scans can land within the same second. Treat that interval as one
-    // second rather than dividing by zero; the report exposes the same value.
-    seconds.max(1) as f64 / 86_400.0
+    seconds as f64 / 86_400.0
 }
 
-fn elapsed_seconds(from: SnapshotPoint, to: SnapshotPoint) -> i64 {
+fn positive_elapsed_seconds(from: SnapshotPoint, to: SnapshotPoint) -> Option<i64> {
     let difference = to.scanned_at.saturating_sub(from.scanned_at);
-    if difference > 0 {
-        difference
-    } else {
-        1
-    }
+    (difference > 0).then_some(difference)
 }
 
 type Series = HashMap<String, Vec<u64>>;
@@ -311,18 +369,21 @@ fn load_directory_series(conn: &Connection, points: &[SnapshotPoint]) -> Result<
     Ok(series)
 }
 
+/// Raw stored ownership tuple. Series are keyed by this rather than the
+/// resolved display label, so two identities resolving to the same label stay
+/// separate and historical snapshots keep their stored identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum OwnerKey {
-    Sid(String),
-    Unix { uid: Option<u32>, gid: Option<u32> },
-    Unknown,
+struct OwnerIdentity {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    sid: Option<String>,
 }
 
 fn load_owner_series(
     conn: &Connection,
     points: &[SnapshotPoint],
     cache: &mut OwnerCache,
-) -> Result<Series> {
+) -> Result<Vec<(String, Vec<u64>)>> {
     let sid_column = if store::has_entry_column(conn, "sid")? {
         "sid"
     } else {
@@ -335,8 +396,7 @@ fn load_owner_series(
           GROUP BY uid, gid, {sid_column}"
     );
 
-    let mut series: Series = HashMap::new();
-    let mut key_names: HashMap<OwnerKey, String> = HashMap::new();
+    let mut series: HashMap<OwnerIdentity, (String, Vec<u64>)> = HashMap::new();
 
     for (index, point) in points.iter().enumerate() {
         let mut statement = conn.prepare(&sql)?;
@@ -350,43 +410,29 @@ fn load_owner_series(
                 .and_then(|value| u32::try_from(value).ok());
             let sid: Option<String> = row.get(2)?;
             let size = row.get::<_, i64>(3)?.max(0) as u64;
+            let identity = OwnerIdentity { uid, gid, sid };
 
-            let key = owner_key(uid, gid, sid);
-            let label = if let Some(label) = key_names.get(&key) {
-                label.clone()
-            } else {
-                let owner = match &key {
-                    OwnerKey::Sid(sid) => cache.resolve_sid(sid).clone(),
-                    OwnerKey::Unix { uid, gid } => cache.resolve_unix(*uid, *gid).clone(),
-                    OwnerKey::Unknown => cache.resolve_unix(None, None).clone(),
-                };
-                let label = owner.label();
-                key_names.insert(key, label.clone());
-                label
+            let entry = match series.entry(identity) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let s = entry.key();
+                    let label = match s
+                        .sid
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|sid| !sid.is_empty())
+                    {
+                        Some(sid) => cache.resolve_sid(sid).label(),
+                        None => cache.resolve_unix(s.uid, s.gid).label(),
+                    };
+                    entry.insert((label, vec![0; points.len()]))
+                }
             };
-
-            let values = series
-                .entry(label)
-                .or_insert_with(|| vec![0; points.len()]);
-            values[index] = values[index].saturating_add(size);
+            entry.1[index] = entry.1[index].saturating_add(size);
         }
     }
 
-    Ok(series)
-}
-
-fn owner_key(uid: Option<u32>, gid: Option<u32>, sid: Option<String>) -> OwnerKey {
-    if let Some(sid) = sid {
-        let trimmed = sid.trim();
-        if !trimmed.is_empty() {
-            return OwnerKey::Sid(trimmed.to_string());
-        }
-    }
-    if uid.is_none() && gid.is_none() {
-        OwnerKey::Unknown
-    } else {
-        OwnerKey::Unix { uid, gid }
-    }
+    Ok(series.into_values().collect())
 }
 
 fn format_rate(rate: f64) -> String {
@@ -467,6 +513,18 @@ pub fn render_terminal(report: &BaselineReport, top: usize) -> String {
     out
 }
 
+fn csv_text_field(value: &str) -> String {
+    let dangerous = matches!(
+        value.trim_start().chars().next(),
+        Some('=' | '+' | '-' | '@')
+    );
+    if dangerous {
+        csv_field(&format!("'{value}"))
+    } else {
+        csv_field(value)
+    }
+}
+
 pub fn render_csv(report: &BaselineReport, top: usize) -> String {
     let mut out = String::from(
         "status,group,current_bytes,latest_delta_bytes,latest_rate_bytes_per_day,\
@@ -478,7 +536,7 @@ pub fn render_csv(report: &BaselineReport, top: usize) -> String {
             out,
             "{},{},{},{},{:.2},{:.2},{:.2},{}",
             if group.exceeded { "above" } else { "ok" },
-            csv_field(&group.name),
+            csv_text_field(&group.name),
             group.current_bytes,
             group.latest_delta,
             group.latest_rate_per_day,
@@ -509,16 +567,26 @@ mod tests {
     }
 
     fn add_snapshot(conn: &Connection, scanned_at: i64, dirs: &[(&str, &[(&str, u64)])]) -> i64 {
+        add_snapshot_at(conn, "/data", Some("test"), scanned_at, dirs)
+    }
+
+    fn add_snapshot_at(
+        conn: &Connection,
+        root: &str,
+        host: Option<&str>,
+        scanned_at: i64,
+        dirs: &[(&str, &[(&str, u64)])],
+    ) -> i64 {
         let tx = conn.unchecked_transaction().unwrap();
         let id = store::insert_snapshot(
             &tx,
             &NewSnapshot {
-                root: "/data",
+                root,
                 scanned_at,
-                host: Some("test"),
+                host,
                 tool_version: "test",
                 scan_options: None,
-            ntfs_state: None,
+                ntfs_state: None,
             },
         )
         .unwrap();
@@ -595,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn window_limits_history_and_non_positive_baseline_still_flags_growth() {
+    fn window_limits_history_and_flat_baseline_does_not_flag_growth() {
         let conn = make_db();
         add_snapshot(&conn, 0, &[("data", &[("a.bin", 1_000)])]);
         add_snapshot(&conn, 86_400, &[("data", &[("a.bin", 1_000)])]);
@@ -611,8 +679,139 @@ mod tests {
         assert_eq!(report.baseline_intervals, 1);
         let data = report.groups.iter().find(|g| g.name == "data").unwrap();
         assert_eq!(data.baseline_rate_per_day, 0.0);
-        assert!(data.exceeded);
+        assert!(!data.exceeded);
         assert!(data.ratio.is_none());
+    }
+
+    #[test]
+    fn clock_skewed_intervals_are_skipped_instead_of_inflating_rates() {
+        let conn = make_db();
+        // Historical interval 1 -> 2 is positive (10 MB/day); interval
+        // 2 -> 3 goes backwards and must be skipped rather than treated as 1s.
+        add_snapshot(&conn, 0, &[("data", &[("a.bin", 10_000_000)])]);
+        add_snapshot(&conn, 86_400, &[("data", &[("a.bin", 20_000_000)])]);
+        add_snapshot(&conn, 2 * 86_400, &[("data", &[("a.bin", 30_000_000)])]);
+        add_snapshot(&conn, 86_400, &[("data", &[("a.bin", 40_000_000)])]);
+        add_snapshot(&conn, 2 * 86_400, &[("data", &[("a.bin", 50_000_000)])]);
+
+        let report = compute(&conn, None, &BaselineOptions::default()).unwrap();
+        assert_eq!(report.baseline_intervals, 2);
+        let data = report.groups.iter().find(|g| g.name == "data").unwrap();
+        // The two valid intervals are 10 MB/day and 10 MB/day.
+        assert!((data.baseline_rate_per_day - 10_000_000.0).abs() < 1.0);
+        assert!(!data.exceeded);
+    }
+
+    #[test]
+    fn backwards_latest_interval_does_not_flag() {
+        let conn = make_db();
+        add_snapshot(&conn, 0, &[("data", &[("a.bin", 1_000)])]);
+        add_snapshot(&conn, 86_400, &[("data", &[("a.bin", 2_000)])]);
+        add_snapshot(&conn, 2 * 86_400, &[("data", &[("a.bin", 3_000)])]);
+        add_snapshot(&conn, 86_400, &[("data", &[("a.bin", 1_000_000)])]);
+
+        let report = compute(&conn, None, &BaselineOptions::default()).unwrap();
+        assert_eq!(report.latest_elapsed_seconds, 0);
+        let data = report.groups.iter().find(|g| g.name == "data").unwrap();
+        assert_eq!(data.latest_rate_per_day, 0.0);
+        assert!(!data.exceeded);
+    }
+
+    #[test]
+    fn history_is_filtered_to_the_same_root_and_host() {
+        let conn = make_db();
+        add_snapshot_at(&conn, "/a", Some("host1"), 0, &[("data", &[("a.bin", 1_000)])]);
+        add_snapshot_at(&conn, "/b", Some("host1"), 1, &[("other", &[("b.bin", 9_000_000)])]);
+        add_snapshot_at(&conn, "/a", Some("host2"), 2, &[("data", &[("a.bin", 8_000_000)])]);
+        add_snapshot_at(&conn, "/a", Some("host1"), 86_400, &[("data", &[("a.bin", 2_000)])]);
+        add_snapshot_at(&conn, "/b", Some("host1"), 2 * 86_400, &[("other", &[("b.bin", 9_000_000)])]);
+        add_snapshot_at(&conn, "/a", Some("host1"), 2 * 86_400, &[("data", &[("a.bin", 3_000)])]);
+        let current =
+            add_snapshot_at(&conn, "/a", Some("host1"), 3 * 86_400, &[("data", &[("a.bin", 30_000)])]);
+
+        let report = compute(&conn, None, &BaselineOptions::default()).unwrap();
+        assert_eq!(report.snapshot_id, current);
+        assert_eq!(report.root, "/a");
+        assert_eq!(report.baseline_snapshot_ids, vec![1, 4, 6]);
+        assert!(!report
+            .groups
+            .iter()
+            .any(|group| group.name == "other"));
+        let data = report.groups.iter().find(|g| g.name == "data").unwrap();
+        assert!((data.baseline_rate_per_day - 1_000.0).abs() < 1.0);
+        assert!(data.exceeded);
+    }
+
+    #[test]
+    fn optional_api_returns_none_when_history_is_missing() {
+        let conn = make_db();
+        add_snapshot(&conn, 0, &[("data", &[("a.bin", 1_000)])]);
+        assert!(compute_optional(&conn, None, &BaselineOptions::default())
+            .unwrap()
+            .is_none());
+        add_snapshot(&conn, 86_400, &[("data", &[("a.bin", 2_000)])]);
+        assert!(compute_with_cache_optional(
+            &conn,
+            None,
+            &BaselineOptions::default(),
+            &mut OwnerCache::new()
+        )
+        .unwrap()
+        .is_none());
+        add_snapshot(&conn, 2 * 86_400, &[("data", &[("a.bin", 3_000)])]);
+        assert!(compute_optional(&conn, None, &BaselineOptions::default())
+            .unwrap()
+            .is_some());
+        // Existing entry point still reports an error.
+        assert!(compute(&conn, Some(1), &BaselineOptions::default()).is_err());
+    }
+
+    #[test]
+    fn owner_series_are_keyed_by_raw_identity_not_display_label() {
+        let conn = make_db();
+        for (index, scanned_at) in [0_i64, 86_400, 2 * 86_400].into_iter().enumerate() {
+            let tx = conn.unchecked_transaction().unwrap();
+            let id = store::insert_snapshot(
+                &tx,
+                &NewSnapshot {
+                    root: "/data",
+                    scanned_at,
+                    host: Some("test"),
+                    tool_version: "test",
+                    scan_options: None,
+                    ntfs_state: None,
+                },
+            )
+            .unwrap();
+            for (path, uid, gid, size) in [
+                ("one.bin", 0_i64, 1_i64, 1_000_i64 + index as i64),
+                ("two.bin", 0_i64, 2_i64, 2_000_i64 + index as i64),
+            ] {
+                tx.execute(
+                    "INSERT INTO entry
+                         (snapshot_id, path, kind, size, allocated, uid, gid)
+                     VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+                    rusqlite::params![id, path, KIND_FILE, size, uid, gid],
+                )
+                .unwrap();
+            }
+            store::write_directory_rollups(&tx, id).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let options = BaselineOptions {
+            group_by: GroupBy::Owner,
+            ..BaselineOptions::default()
+        };
+        let report = compute(&conn, None, &options).unwrap();
+        assert_eq!(report.groups.len(), 2);
+        let mut totals: Vec<u64> = report
+            .groups
+            .iter()
+            .map(|group| group.current_bytes)
+            .collect();
+        totals.sort_unstable();
+        assert_eq!(totals, vec![1_002, 2_002]);
     }
 
     #[test]

@@ -274,7 +274,7 @@ fn ntfs_image_scan_writes_paths_sizes_sids_and_rebases_subtree() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert_eq!(report, (1000, 1024, Some("S-1-5-21-1-2".to_string()), Some("7".to_string())));
+    assert_eq!(report, (1000, 1024, Some("S-1-5-21-1-2".to_string()), Some("7:1".to_string())));
 
     let longfile: i64 = connection
         .query_row(

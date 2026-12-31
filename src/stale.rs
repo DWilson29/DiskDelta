@@ -219,25 +219,31 @@ pub fn compute_with_cache(
     };
 
     let cutoff = meta.scanned_at.saturating_sub(options.threshold_seconds);
-    // Databases written before format version 5 have no SID column. They are
-    // readable without migration, so select a literal NULL in its place.
+    // Databases written before format version 5 have no SID column, and version
+    // 2 predates `allocated`. Read-only snapshots are never migrated, so select
+    // literal fallbacks in their place.
     let sid_column = if crate::store::has_entry_column(conn, "sid")? {
         "sid"
     } else {
         "NULL"
     };
+    let allocated_column = if crate::store::has_entry_column(conn, "allocated")? {
+        "allocated"
+    } else {
+        "0"
+    };
     let sql = match time_field {
         // An entry with no atime falls back to mtime. An entry with neither is
         // counted as unknown above and never reaches this query.
         TimeField::Atime => format!(
-            "SELECT path, size, allocated, uid, gid, {sid_column}, mtime, atime
+            "SELECT path, size, {allocated_column}, uid, gid, {sid_column}, mtime, atime
                FROM entry
               WHERE snapshot_id = ?1 AND kind = ?2
                 AND ((atime IS NOT NULL AND atime <= ?3)
                      OR (atime IS NULL AND mtime IS NOT NULL AND mtime <= ?3))"
         ),
         TimeField::Mtime => format!(
-            "SELECT path, size, allocated, uid, gid, {sid_column}, mtime, atime
+            "SELECT path, size, {allocated_column}, uid, gid, {sid_column}, mtime, atime
                FROM entry
               WHERE snapshot_id = ?1 AND kind = ?2
                 AND mtime IS NOT NULL AND mtime <= ?3"
@@ -449,16 +455,24 @@ struct TimestampCounts {
 }
 
 fn timestamp_counts(conn: &Connection, snapshot_id: i64) -> Result<TimestampCounts> {
-    let counts = conn.query_row(
+    let allocated_column = if crate::store::has_entry_column(conn, "allocated")? {
+        "allocated"
+    } else {
+        "0"
+    };
+    let sql = format!(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN atime IS NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN atime IS NOT NULL AND mtime IS NOT NULL
                                    AND atime <= mtime THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN mtime IS NULL THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN atime IS NULL AND mtime IS NULL THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN allocated > 0 THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN {allocated_column} > 0 THEN 1 ELSE 0 END), 0)
            FROM entry
-          WHERE snapshot_id = ?1 AND kind = ?2",
+          WHERE snapshot_id = ?1 AND kind = ?2"
+    );
+    let counts = conn.query_row(
+        &sql,
         params![snapshot_id, KIND_FILE],
         |row| {
             Ok(TimestampCounts {
@@ -521,11 +535,16 @@ fn assess_atime(meta: &SnapshotMeta, counts: &TimestampCounts) -> AtimeAssessmen
                 AtimeReliability::Reliable,
                 format!("{point} is mounted strictatime"),
             )
+        } else if mounted("nodiratime") {
+            (
+                AtimeReliability::SuspectedUnreliable,
+                format!("{point} is mounted nodiratime, so atime updates are limited"),
+            )
         } else {
-            heuristic_atime(counts)
+            platform_atime(counts)
         }
     } else {
-        heuristic_atime(counts)
+        platform_atime(counts)
     };
 
     if counts.atime_missing > 0 && counts.atime_missing < counts.files {
@@ -545,6 +564,21 @@ fn assess_atime(meta: &SnapshotMeta, counts: &TimestampCounts) -> AtimeAssessmen
         mount_point,
         mount_options,
     }
+}
+
+#[cfg(windows)]
+fn platform_atime(counts: &TimestampCounts) -> (AtimeReliability, String) {
+    let (reliability, mut reason) = heuristic_atime(counts);
+    reason.push_str(
+        "; on Windows, last-access updates are deferred and may be disabled system-wide \
+         (NtfsDisableLastAccessUpdate)",
+    );
+    (reliability, reason)
+}
+
+#[cfg(not(windows))]
+fn platform_atime(counts: &TimestampCounts) -> (AtimeReliability, String) {
+    heuristic_atime(counts)
 }
 
 fn heuristic_atime(counts: &TimestampCounts) -> (AtimeReliability, String) {
@@ -627,7 +661,64 @@ fn detect_mount(root: &Path) -> Option<(String, String)> {
     best.map(|(path, options)| (path.to_string_lossy().into_owned(), options))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// macOS exposes the mount table through `getmntinfo`. Only the flags relevant
+/// to access times are mapped to option names; the report only needs to know
+/// whether the mount disables atime updates.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn detect_mount(root: &Path) -> Option<(String, String)> {
+    use std::ffi::CStr;
+    use std::path::PathBuf;
+
+    let root = std::fs::canonicalize(root).ok()?;
+    let mut buffer: *mut libc::statfs = std::ptr::null_mut();
+    let count = unsafe { libc::getmntinfo(&mut buffer, libc::MNT_NOWAIT) };
+    if count <= 0 || buffer.is_null() {
+        return None;
+    }
+    let mounts = unsafe { std::slice::from_raw_parts(buffer, count as usize) };
+    let mut best: Option<(PathBuf, String)> = None;
+
+    for mount in mounts {
+        let point = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let mount_path = PathBuf::from(point);
+        let canonical = std::fs::canonicalize(&mount_path).unwrap_or(mount_path);
+        if root != canonical && !root.starts_with(&canonical) {
+            continue;
+        }
+        let options = if (mount.f_flags & libc::MNT_NOATIME as u32) != 0 {
+            "noatime".to_string()
+        } else {
+            String::new()
+        };
+        let longer = best
+            .as_ref()
+            .map_or(true, |(existing, _)| {
+                canonical.as_os_str().len() > existing.as_os_str().len()
+            });
+        if longer {
+            best = Some((canonical, options));
+        }
+    }
+
+    best.map(|(path, options)| (path.to_string_lossy().into_owned(), options))
+}
+
+/// Windows has no mount-option table equivalent to Unix flags; last-access
+/// behavior is global (and often disabled). The assessment documents that in
+/// its reason and relies on the atime/mtime heuristic.
+#[cfg(windows)]
+fn detect_mount(_root: &Path) -> Option<(String, String)> {
+    None
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    windows
+)))]
 fn detect_mount(_root: &Path) -> Option<(String, String)> {
     None
 }
@@ -864,6 +955,19 @@ fn files_label(files: u64) -> String {
     }
 }
 
+/// Quote a CSV text field and neutralize spreadsheet formula prefixes.
+fn csv_text_field(value: &str) -> String {
+    let dangerous = matches!(
+        value.trim_start().chars().next(),
+        Some('=' | '+' | '-' | '@')
+    );
+    if dangerous {
+        csv_field(&format!("'{value}"))
+    } else {
+        csv_field(value)
+    }
+}
+
 /// Render one CSV row per `(owner, top-level directory)` group. Metadata and
 /// atime warnings go to stderr in the CLI so stdout stays machine-readable.
 pub fn render_csv(report: &StaleReport) -> String {
@@ -878,14 +982,14 @@ pub fn render_csv(report: &StaleReport) -> String {
             let _ = writeln!(
                 out,
                 "{},{},{},{},{},{},{},{}",
-                csv_field(&owner.account_label()),
+                csv_text_field(&owner.account_label()),
                 uid,
                 if owner.is_resolved() { 1 } else { 0 },
-                csv_field(&dir.path),
+                csv_text_field(&dir.path),
                 dir.files,
                 dir.apparent_bytes,
                 dir.allocated_bytes,
-                csv_field(team),
+                csv_text_field(team),
             );
         }
     }
@@ -1648,6 +1752,102 @@ mod tests {
         assert_eq!(report.files, 1);
         assert_eq!(report.apparent_bytes, 100);
         assert_eq!(report.owners[0].sid, None);
+    }
+
+    #[test]
+    fn reads_version_2_snapshots_without_allocated_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE snapshot (
+                 id           INTEGER PRIMARY KEY,
+                 root         TEXT NOT NULL,
+                 scanned_at   INTEGER NOT NULL,
+                 host         TEXT,
+                 tool_version TEXT NOT NULL,
+                 duration_ms  INTEGER NOT NULL,
+                 entry_count  INTEGER NOT NULL,
+                 total_bytes  INTEGER NOT NULL,
+                 error_count  INTEGER NOT NULL
+             );
+             CREATE TABLE entry (
+                 snapshot_id INTEGER NOT NULL,
+                 path        TEXT NOT NULL,
+                 kind        INTEGER NOT NULL,
+                 size        INTEGER NOT NULL,
+                 mtime       INTEGER,
+                 atime       INTEGER,
+                 uid         INTEGER,
+                 gid         INTEGER
+             );
+             INSERT INTO snapshot
+                 (id, root, scanned_at, host, tool_version, duration_ms,
+                  entry_count, total_bytes, error_count)
+             VALUES (1, '/data', 1600000000, NULL, 'test', 0, 1, 100, 0);
+             INSERT INTO entry
+                 (snapshot_id, path, kind, size, mtime, atime, uid, gid)
+             VALUES (1, 'old.bin', 0, 100, 1500000000, 1500000000, 1000, 1000);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+        let meta = store::read_snapshot(&conn, None).unwrap();
+        let report = compute(
+            &conn,
+            &meta,
+            &StaleOptions {
+                threshold_seconds: YEAR,
+                time_field: Some(TimeField::Mtime),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(report.files, 1);
+        assert_eq!(report.apparent_bytes, 100);
+        assert_eq!(report.allocated_bytes, 0);
+        assert!(!report.allocated_available);
+        assert_eq!(report.reclaimable_bytes(), 100);
+        assert_eq!(report.owners[0].sid, None);
+    }
+
+    #[test]
+    fn csv_neutralizes_spreadsheet_formula_prefixes() {
+        let conn = make_db();
+        let id = make_snapshot(&conn, 1_000);
+        insert_file(
+            &conn,
+            id,
+            "=danger,inc/old.bin",
+            100,
+            100,
+            Some(old()),
+            Some(old()),
+            Some(4_000_000_000),
+        );
+        insert_file(
+            &conn,
+            id,
+            "@other/old.bin",
+            50,
+            50,
+            Some(old()),
+            Some(old()),
+            Some(4_000_000_001),
+        );
+
+        let report = compute(
+            &conn,
+            &store::read_snapshot(&conn, Some(id)).unwrap(),
+            &StaleOptions {
+                threshold_seconds: YEAR,
+                time_field: Some(TimeField::Mtime),
+            },
+        )
+        .unwrap();
+        let csv = render_csv(&report);
+        assert!(csv.contains("\"'=danger,inc\""), "{csv}");
+        assert!(csv.contains(",'@other,"), "{csv}");
+        assert!(!csv.contains(",=danger"), "{csv}");
+        assert!(!csv.contains(",@other"), "{csv}");
     }
 
     #[test]

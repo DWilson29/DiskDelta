@@ -19,12 +19,15 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::baseline::{BaselineGroup, BaselineReport};
 use crate::{human_bytes, human_bytes_signed, Result};
 
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 10;
+
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Destinations for alerts. All configured destinations receive the same
 /// flagged groups, formatted for that destination.
@@ -347,6 +350,12 @@ struct ParsedUrl {
 
 fn parse_url(url: &str) -> Result<ParsedUrl> {
     let trimmed = url.trim();
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("webhook URL must not contain control characters or whitespace".into());
+    }
     let (scheme, rest) = trimmed
         .split_once("://")
         .ok_or_else(|| format!("webhook URL '{trimmed}' must start with http:// or https://"))?;
@@ -360,6 +369,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
             .into());
         }
     };
+    let rest = rest.split('#').next().unwrap_or("");
     if rest.is_empty() {
         return Err("webhook URL is missing a host".into());
     }
@@ -377,7 +387,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
     }
 
     let default_port = if secure { 443 } else { 80 };
-    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+    let (host, port, ipv6) = if let Some(stripped) = authority.strip_prefix('[') {
         let end = stripped
             .find(']')
             .ok_or("webhook URL has an unterminated IPv6 host")?;
@@ -390,27 +400,28 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
         } else {
             return Err("webhook URL has invalid characters after IPv6 host".into());
         };
-        (host, port)
+        (host, port, true)
     } else if let Some((host, port_text)) = authority.rsplit_once(':') {
         if host.contains(':') {
             return Err("IPv6 webhook hosts must be wrapped in [brackets]".into());
         }
-        (host.to_string(), parse_port(port_text)?)
+        (host.to_string(), parse_port(port_text)?, false)
     } else {
-        (authority.to_string(), default_port)
+        (authority.to_string(), default_port, false)
     };
 
     if host.is_empty() {
         return Err("webhook URL is missing a host".into());
     }
+    if ipv6 {
+        if !is_valid_ipv6_host(&host) {
+            return Err(format!("webhook URL has invalid IPv6 host '{host}'").into());
+        }
+    } else if !is_valid_hostname(&host) {
+        return Err(format!("webhook URL has invalid host '{host}'").into());
+    }
 
-    let path = if suffix.is_empty() {
-        "/".to_string()
-    } else if suffix.starts_with('?') {
-        format!("/{suffix}")
-    } else {
-        suffix.to_string()
-    };
+    let path = encode_request_path(suffix)?;
 
     Ok(ParsedUrl {
         host,
@@ -419,6 +430,74 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
         path,
         secure,
     })
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    host.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
+fn is_valid_ipv6_host(host: &str) -> bool {
+    host.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '.' | '%' | '-' | '_'))
+}
+
+fn is_request_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+                | b'?'
+        )
+}
+
+fn encode_request_path(suffix: &str) -> Result<String> {
+    let raw = if suffix.is_empty() {
+        "/".to_string()
+    } else if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else {
+        suffix.to_string()
+    };
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return Err("webhook URL path contains an invalid percent-escape".into());
+            }
+            out.push_str(&raw[index..index + 3]);
+            index += 3;
+        } else if is_request_path_byte(byte) {
+            out.push(byte as char);
+            index += 1;
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+            index += 1;
+        }
+    }
+    Ok(out)
 }
 
 fn parse_port(text: &str) -> Result<u16> {
@@ -434,21 +513,56 @@ fn parse_port(text: &str) -> Result<u16> {
 fn post_json(url: &str, body: &str, timeout: Duration) -> Result<()> {
     let parsed = parse_url(url)?;
     if parsed.secure {
-        return post_with_curl(url, body, timeout);
+        let sanitized = format!("https://{}{}", parsed.host_header, parsed.path);
+        return post_with_curl(&sanitized, body, timeout);
     }
     post_http(&parsed, body, timeout)
 }
 
+fn ensure_http_text_safe(value: &str, label: &str) -> Result<()> {
+    if value
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == 0x7f || !byte.is_ascii())
+    {
+        return Err(format!("{label} contains invalid characters").into());
+    }
+    Ok(())
+}
+
 fn post_http(parsed: &ParsedUrl, body: &str, timeout: Duration) -> Result<()> {
-    let mut addresses = (parsed.host.as_str(), parsed.port)
+    if !parsed.path.starts_with('/') {
+        return Err("webhook request path must start with '/'".into());
+    }
+    ensure_http_text_safe(&parsed.path, "webhook request path")?;
+    ensure_http_text_safe(&parsed.host_header, "webhook host header")?;
+
+    let addresses = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|err| format!("cannot resolve {}: {err}", parsed.host))?;
-    let address = addresses
-        .next()
-        .ok_or_else(|| format!("no addresses found for {}", parsed.host))?;
-
-    let mut stream = TcpStream::connect_timeout(&address, timeout)
-        .map_err(|err| format!("cannot connect to {}:{}: {err}", parsed.host, parsed.port))?;
+    let mut last_error = None;
+    let mut connected = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let mut stream = match connected {
+        Some(stream) => stream,
+        None => match last_error {
+            Some(err) => {
+                return Err(format!(
+                    "cannot connect to {}:{}: {err}",
+                    parsed.host, parsed.port
+                )
+                .into());
+            }
+            None => return Err(format!("no addresses found for {}", parsed.host).into()),
+        },
+    };
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
@@ -470,7 +584,7 @@ fn post_http(parsed: &ParsedUrl, body: &str, timeout: Duration) -> Result<()> {
     stream.write_all(body.as_bytes())?;
     stream.flush()?;
 
-    let response = read_response(&mut stream)?;
+    let response = read_response(&mut stream, timeout)?;
     let (status, response_body) = parse_response(&response)?;
     if !(200..300).contains(&status) {
         let excerpt = response_body.trim();
@@ -483,36 +597,83 @@ fn post_http(parsed: &ParsedUrl, body: &str, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-fn read_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
+fn read_response_chunk(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> Result<usize> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("webhook response timed out".into());
+    }
+    stream.set_read_timeout(Some(remaining))?;
+    match stream.read(chunk) {
+        Ok(read) => Ok(read),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::TimedOut
+                || err.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Err("webhook response timed out".into())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_response(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("webhook response timeout is too large")?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
-        let read = stream.read(&mut chunk)?;
+        let read = read_response_chunk(stream, &mut chunk, deadline)?;
         if read == 0 {
             break;
         }
         buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > MAX_RESPONSE_BYTES {
+            return Err("webhook response exceeds maximum size".into());
+        }
         if let Some(header_end) = find_bytes(&buffer, b"\r\n\r\n") {
+            if header_end > MAX_RESPONSE_HEADER_BYTES {
+                return Err("webhook response headers exceed maximum size".into());
+            }
             let header_text = String::from_utf8_lossy(&buffer[..header_end]);
             let content_length = header_text.lines().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 if name.trim().eq_ignore_ascii_case("content-length") {
-                    value.trim().parse::<usize>().ok()
+                    Some(value.trim().to_string())
                 } else {
                     None
                 }
             });
-            if let Some(length) = content_length {
-                let expected = header_end + 4 + length;
+            if let Some(length_text) = content_length {
+                let length = length_text.parse::<u64>().map_err(|_| {
+                    format!("webhook response has invalid Content-Length '{length_text}'")
+                })?;
+                let length = usize::try_from(length)
+                    .map_err(|_| "webhook response Content-Length is too large")?;
+                let expected = header_end
+                    .checked_add(4)
+                    .and_then(|value| value.checked_add(length))
+                    .ok_or("webhook response Content-Length overflows")?;
+                if expected > MAX_RESPONSE_BYTES {
+                    return Err("webhook response exceeds maximum size".into());
+                }
                 while buffer.len() < expected {
-                    let read = stream.read(&mut chunk)?;
+                    let read = read_response_chunk(stream, &mut chunk, deadline)?;
                     if read == 0 {
                         break;
                     }
                     buffer.extend_from_slice(&chunk[..read]);
+                    if buffer.len() > MAX_RESPONSE_BYTES {
+                        return Err("webhook response exceeds maximum size".into());
+                    }
                 }
             }
             break;
+        } else if buffer.len() > MAX_RESPONSE_HEADER_BYTES {
+            return Err("webhook response headers exceed maximum size".into());
         }
     }
     Ok(buffer)
@@ -618,7 +779,6 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
 
     fn sample_report() -> BaselineReport {
         BaselineReport {
@@ -787,6 +947,162 @@ mod tests {
         assert!(parse_url("example.com/hook").is_err());
         assert!(parse_url("http://").is_err());
         assert!(parse_url("http://example.com:0").is_err());
+    }
+
+    #[test]
+    fn parse_url_rejects_injection_and_normalizes_path() {
+        for bad in [
+            "http://example.com/hook\r\nX-Injected: 1",
+            "http://example.com/hook\nX-Injected: 1",
+            "http://example.com/hook\rX-Injected: 1",
+            "http://example.com /hook",
+            "http://exa\tmple.com/hook",
+            "http://exa\x00mple.com/hook",
+            "http://example.com/hook\u{7f}",
+            "http://user:pass@example.com/hook",
+            "http://exa<mple.com/hook",
+            "http://example.com/100%",
+            "http://example.com/%zz",
+        ] {
+            assert!(parse_url(bad).is_err(), "expected rejection for {bad:?}");
+        }
+
+        let parsed = parse_url("http://example.com/a%20b/ünïcode?q=1#fragment").unwrap();
+        assert_eq!(parsed.path, "/a%20b/%C3%BCn%C3%AFcode?q=1");
+        assert_eq!(parse_url("http://example.com/hook#frag").unwrap().path, "/hook");
+        assert_eq!(parse_url("http://example.com#frag").unwrap().path, "/");
+        assert_eq!(
+            parse_url("http://example.com/hook%0d%0aX:1").unwrap().path,
+            "/hook%0d%0aX:1"
+        );
+    }
+
+    #[test]
+    fn post_http_rejects_unsafe_request_components() {
+        let bad_path = ParsedUrl {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            host_header: "127.0.0.1".to_string(),
+            path: "/hook\r\nX-Injected: 1".to_string(),
+            secure: false,
+        };
+        let err = post_http(&bad_path, "{}", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("path"), "{err}");
+
+        let bad_host = ParsedUrl {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            host_header: "127.0.0.1\r\nX-Injected: 1".to_string(),
+            path: "/hook".to_string(),
+            secure: false,
+        };
+        let err = post_http(&bad_host, "{}", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("host"), "{err}");
+    }
+
+    fn spawn_raw_server(response: Vec<u8>) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (address, handle)
+    }
+
+    #[test]
+    fn read_response_rejects_oversized_and_overflowing_content_length() {
+        let responses = vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999999999999999999999\r\n\r\n".to_vec(),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            )
+            .into_bytes(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n".to_vec(),
+        ];
+        for response in responses {
+            let (address, handle) = spawn_raw_server(response);
+            let mut stream = TcpStream::connect(address).unwrap();
+            let err = read_response(&mut stream, Duration::from_secs(2))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Content-Length") || err.contains("maximum size"),
+                "{err}"
+            );
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn read_response_rejects_oversized_headers() {
+        let mut response = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        response.resize(MAX_RESPONSE_HEADER_BYTES + 4096, b'a');
+        let (address, handle) = spawn_raw_server(response);
+        let mut stream = TcpStream::connect(address).unwrap();
+        let err = read_response(&mut stream, Duration::from_secs(2))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("headers"), "{err}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_response_times_out_when_server_dribbles_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                let _ = stream.flush();
+                for _ in 0..25 {
+                    thread::sleep(Duration::from_millis(20));
+                    if stream.write_all(b"a").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        let started = Instant::now();
+        let err = read_response(&mut stream, Duration::from_millis(150))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+        drop(stream);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn payload_json_escapes_control_characters_and_backslashes() {
+        let mut report = sample_report();
+        report.root = "/data/line\nbreak\\\"\u{1}".to_string();
+        report.groups[0].name = "group\t\u{1f}".to_string();
+        let json = build_webhook_payload(&report);
+        assert!(json.contains("\\n"), "{json}");
+        assert!(json.contains("\\t"), "{json}");
+        assert!(json.contains("\\u0001"), "{json}");
+        assert!(json.contains("\\u001f"), "{json}");
+        assert!(!json.chars().any(|ch| ch.is_control()), "{json}");
+
+        let email = build_email_payload(&report, &["a\"b\nc".to_string()]);
+        assert!(email.contains("\"to\":[\"a\\\"b\\nc\"]"), "{email}");
+        assert!(!email.chars().any(|ch| ch.is_control()), "{email}");
+
+        let slack = build_slack_payload(&report);
+        assert!(!slack.chars().any(|ch| ch.is_control()), "{slack}");
     }
 
     #[test]
